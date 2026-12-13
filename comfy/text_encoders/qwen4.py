@@ -30,7 +30,6 @@ from .llama import (
     KVCacheModel,
     MLP,
     RMSNorm,
-    apply_rope,
     moe_experts_forward,
     precompute_freqs_cis,
 )

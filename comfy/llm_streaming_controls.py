@@ -26,10 +26,7 @@ from typing import Any, Callable, Optional, Sequence
 import torch
 
 import comfy.model_management
-from comfy.hybrid_prefix_cache import (
-    evict_registered_prefix_caches,
-    prefix_caches_release_memory,
-)
+from comfy.hybrid_prefix_cache import evict_registered_prefix_caches
 
 logger = logging.getLogger("comfy.llm_streaming_controls")
 

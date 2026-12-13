@@ -6,9 +6,7 @@ and transactional speculative decoding."""
 
 from __future__ import annotations
 
-import dataclasses
 import gc
-import json
 import threading
 import weakref
 from typing import Any
@@ -24,7 +22,6 @@ if not torch.cuda.is_available():
 import comfy.model_management as mm
 import comfy.ops as comfy_ops
 import comfy.sd as comfy_sd
-from comfy.aimdo_io_bridge import AimdoBatchFileReader
 from comfy.hybrid_prefix_cache import HybridPrefixCache
 from comfy.llm_streaming_controls import (
     FP16_GROUP64_MAX_SCALE,
@@ -34,20 +31,15 @@ from comfy.llm_streaming_controls import (
     LlmStreamingSession,
     dequantize_kv_int8_butterfly,
     quantize_kv_by_format,
-    quantize_kv_int8_butterfly,
     quantize_kv_int8_group64,
     releasable_streaming_memory_bytes,
 )
 from comfy.model_patcher import CallbacksMP, ModelPatcher
 from comfy.speculative_draft_runner import (
     DraftProposal,
-    ExternalDraftModelAdapter,
     HybridStateCheckpointer,
-    SpeculativeDraftRunner,
     SpeculativeVerifyEngine,
-    get_hardware_profile,
 )
-from comfy.text_encoders import qwen4 as qwen4_mod
 from comfy.text_encoders.llama import FixedKVCache
 from comfy.text_encoders.qwen35 import LinearKV
 from comfy.vmm_slab_patcher import (

@@ -3861,7 +3861,6 @@ class VmmModelPatcherDynamic(ModelPatcherDynamic):
         non_slab, _ = self._collect_non_slab_tensors()
         if not non_slab:
             return 0
-        total_bytes = self._non_slab_tensor_bytes(non_slab)
         actual_resident = self._actual_non_slab_resident_bytes()
         unmoved = [t for t in non_slab if t.device != target_dev]
         unmoved_bytes = self._non_slab_tensor_bytes(unmoved)

@@ -18,7 +18,6 @@ import comfy.model_management
 from comfy.speculative_draft_runner import (
     DraftProposal,
     ExternalDraftModelAdapter,
-    HARDWARE_PROFILES,
     HybridStateCheckpointer,
     MtpHeadDraftAdapter,
     RingNgramDraftAdapter,
@@ -27,7 +26,6 @@ from comfy.speculative_draft_runner import (
     get_hardware_profile,
     run_piece_differentiation_benchmark,
 )
-from comfy.vmm_slab_patcher import ShadowArcExpertSlabCache
 
 
 class _FakeLinearKV:

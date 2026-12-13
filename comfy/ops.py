@@ -2537,8 +2537,9 @@ class Dp4aInt8LinearAdapter:
         x_2d = x_in.reshape(-1, orig_shape[-1]).contiguous()
         qw = self.qweight.to(device=x_2d.device)
         sc = self.scale_1d.to(device=x_2d.device)
-        if use_dp4a_kernel and hasattr(comfy_kitchen, "dp4a_dense_gemm"):
-            out = comfy_kitchen.dp4a_dense_gemm(x_2d, qw, sc)
+        ck_mod = getattr(quant_ops, "ck", None)
+        if use_dp4a_kernel and ck_mod is not None and hasattr(ck_mod, "dp4a_dense_gemm"):
+            out = ck_mod.dp4a_dense_gemm(x_2d, qw, sc)
         else:
             out = torch.nn.functional.linear(x_2d.float(), qw.float() * sc.unsqueeze(1)).to(x.dtype)
         if self.bias is not None:

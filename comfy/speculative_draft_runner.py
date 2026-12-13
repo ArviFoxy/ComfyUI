@@ -21,22 +21,16 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
-import math
 import statistics
+import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Optional, Protocol, Sequence
 
 import torch
 import torch.nn.functional as F
 
 import comfy.model_management
-from comfy.llm_streaming_controls import (
-    GranularCudaGraphScheduler,
-    LlmBridgeControls,
-    SamplingConfig,
-    sample_token_ingraph,
-)
 from comfy.vmm_slab_patcher import ShadowArcExpertSlabCache
 
 try:
@@ -1228,7 +1222,7 @@ def _cli() -> int:
         num_tokens=args.num_tokens,
         draft_k=args.draft_k,
     )
-    print(json.dumps(res, indent=2))
+    sys.stdout.write(json.dumps(res, indent=2) + "\n")
     return 0
 
 
