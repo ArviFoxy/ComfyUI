@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,12 +58,24 @@ VERIFY_ZERO_MAT_STOCHASTIC = "zero_mat_spec_verify"
 VERIFY_GREEDY_EXACT = "greedy_exact_argmax"
 
 FP16_FINITE_MAX: float = 65504.0
+# Kitchen K2 group-64 INT8 KV scale ceiling: 515.5 * 127 = 65468.5 <= 65504.0
+# (516.0 * 127 = 65532.0 overflows FP16 to inf).
+FP16_GROUP64_MAX_SCALE: float = 515.5
 # Largest bfloat16 finite value <= 65504.0 (65504.0 rounds UP to 65536.0 in bf16 -> inf in fp16).
 BF16_FP16_SAFE_MAX: float = 65280.0
 # Smallest positive subnormal fp16 scale floor to prevent underflow-to-zero on tiny non-zero groups.
 FP16_MIN_POSITIVE_SCALE: float = 2.0 ** -24
 NVFP4_MIN_TOKENS_M: int = 64
 DEFAULT_CUDA_GRAPH_BLOCK_SIZE: int = 4
+
+KV_FORMAT_FLOAT: str = "float"
+KV_FORMAT_INT8_GROUP64_FP16: str = "int8_group64_fp16"
+KV_FORMAT_INT8_BUTTERFLY_PER_TOKEN_FP32: str = "int8_butterfly_per_token_fp32"
+ALLOWED_KV_FORMATS: tuple[str, ...] = (
+    KV_FORMAT_FLOAT,
+    KV_FORMAT_INT8_GROUP64_FP16,
+    KV_FORMAT_INT8_BUTTERFLY_PER_TOKEN_FP32,
+)
 
 
 def _validate_positive_float_not_bool(
@@ -100,18 +113,93 @@ def _vbars_prefix_cache_release_hook(
     return evict_registered_prefix_caches(target_bytes, device_type=device_type)
 
 
+def releasable_streaming_memory_bytes(device: Optional[Any] = None) -> int:
+    """Return total physically releasable bytes across registered prefix caches and unpinned VMM slabs."""
+    total = 0
+    try:
+        from comfy.hybrid_prefix_cache import registered_prefix_cache_bytes
+
+        total += max(0, int(registered_prefix_cache_bytes(device=device)))
+    except Exception:
+        pass
+    try:
+        from comfy.vmm_slab_patcher import vbars_releasable_bytes
+
+        total += max(0, int(vbars_releasable_bytes(device=device)))
+    except Exception:
+        pass
+    return total
+
+
+def _model_management_pressure_reclaim(
+    target_bytes: Optional[int] = None,
+    device: Optional[Any] = None,
+) -> int:
+    """Device-scoped pressure callback invoked by ``soft_empty_cache()`` and ``free_memory()``."""
+    freed = 0
+    want = (1 << 62) if target_bytes is None else max(0, int(target_bytes))
+    if want <= 0:
+        return 0
+    try:
+        if device is not None:
+            freed += max(0, int(evict_registered_prefix_caches(want, device=device)))
+        else:
+            freed += max(0, int(evict_registered_prefix_caches(want)))
+    except Exception:
+        logger.debug("Prefix cache pressure reclaim failed", exc_info=True)
+
+    rem = want - freed
+    if rem > 0:
+        try:
+            from comfy.vmm_slab_patcher import vbars_free
+
+            freed += max(0, int(vbars_free(rem, device=device)))
+        except Exception:
+            logger.debug("VBAR pressure reclaim failed", exc_info=True)
+
+    try:
+        from comfy.aimdo_io_bridge import AimdoBatchFileReader
+
+        dev_idx = -1
+        if isinstance(device, int):
+            dev_idx = int(device)
+        elif isinstance(device, torch.device) and device.type == "cuda":
+            dev_idx = int(device.index if device.index is not None else 0)
+        AimdoBatchFileReader().reclaim_staging(dev_idx)
+    except Exception:
+        pass
+    return freed
+
+
 def register_prefix_cache_vbars_hook() -> None:
-    """Explicitly wire :func:`prefix_caches_release_memory` into :func:`vbars_free` (idempotent)."""
+    """Wire prefix cache + VBAR pressure reclamation into ``vbars_free`` and ``model_management``."""
     from comfy.vmm_slab_patcher import register_vbars_free_hook
 
     register_vbars_free_hook(_vbars_prefix_cache_release_hook)
+    if hasattr(comfy.model_management, "register_memory_pressure_callback"):
+        comfy.model_management.register_memory_pressure_callback(
+            _model_management_pressure_reclaim,
+            releasable_streaming_memory_bytes,
+        )
 
 
 def unregister_prefix_cache_vbars_hook() -> None:
-    """Remove :func:`prefix_caches_release_memory` from :func:`vbars_free`."""
+    """Remove prefix cache + VBAR pressure hooks from ``vbars_free`` and ``model_management``."""
     from comfy.vmm_slab_patcher import unregister_vbars_free_hook
 
     unregister_vbars_free_hook(_vbars_prefix_cache_release_hook)
+    if hasattr(comfy.model_management, "unregister_memory_pressure_callback"):
+        comfy.model_management.unregister_memory_pressure_callback(
+            _model_management_pressure_reclaim
+        )
+
+
+# Register model_management pressure callback on import so soft_empty_cache() reclaims slabs/caches.
+if hasattr(comfy.model_management, "register_memory_pressure_callback"):
+    comfy.model_management.register_memory_pressure_callback(
+        _model_management_pressure_reclaim,
+        releasable_streaming_memory_bytes,
+    )
 
 
 install_vbars_prefix_cache_hook = register_prefix_cache_vbars_hook
@@ -469,6 +557,7 @@ class LlmStreamingSession:
         allow_fallback_tokenizer: bool = False,
         vmm_patcher: Optional[Any] = None,
         prefix_cache: Optional[Any] = None,
+        graph_scheduler: Optional[Any] = None,
         interrupt_checker: Optional[Callable[[], None]] = None,
     ) -> None:
         self.max_kv_slots = int(max_kv_slots)
@@ -482,6 +571,7 @@ class LlmStreamingSession:
             )
         self._vmm_patcher = vmm_patcher
         self.prefix_cache = prefix_cache
+        self._graph_scheduler = graph_scheduler
         if prefix_cache is not None:
             register_prefix_cache_vbars_hook()
         self._interrupt_checker = (
@@ -489,12 +579,48 @@ class LlmStreamingSession:
             if interrupt_checker is not None
             else comfy.model_management.throw_exception_if_processing_interrupted
         )
+        self._session_lock = threading.Lock()
+        self._active_generation: bool = False
+        self._cancel_event: Optional[threading.Event] = None
         self.interrupted: bool = False
         self.last_interrupt_exception: Optional[BaseException] = None
+        self.last_interrupt_summary: Optional[dict[str, str]] = None
         self.last_partial_result: Optional[dict[str, Any]] = None
         self.last_unwind_ms: float = 0.0
         self.generated_tokens: list[int] = []
         self.step_metrics: list[StreamStepMetrics] = []
+
+    def cancel(self) -> None:
+        """Request cancellation for the active generation on this session only."""
+        ev = self._cancel_event
+        if ev is not None:
+            ev.set()
+
+    def close(self) -> None:
+        """Release owned graph handles and clear transient references."""
+        self.active_kv_slots = 0
+        self.last_interrupt_exception = None
+        self.last_interrupt_summary = None
+        self.last_partial_result = None
+        if self._graph_scheduler is not None:
+            try:
+                self._graph_scheduler.invalidate()
+            except Exception:
+                logger.debug("Graph scheduler invalidate failed on session close", exc_info=True)
+        self._graph_scheduler = None
+
+    @staticmethod
+    def _make_traceback_free_exception(exc: BaseException) -> BaseException:
+        """Build a traceback-free copy of ``exc`` so stack-frame CUDA tensors are never retained."""
+        msg = str(exc)
+        try:
+            clean = type(exc)(msg)
+        except Exception:
+            clean = RuntimeError(f"{type(exc).__name__}: {msg}")
+        clean.__traceback__ = None
+        clean.__cause__ = None
+        clean.__context__ = None
+        return clean
 
     def _unwind_on_interrupt(
         self,
@@ -504,7 +630,13 @@ class LlmStreamingSession:
     ) -> float:
         t0 = time.perf_counter()
         self.interrupted = True
-        self.last_interrupt_exception = exc
+        self.last_interrupt_summary = {
+            "type": type(exc).__name__,
+            "message": str(exc),
+        }
+        # Store traceback-free exception so local CUDA tensors from the interrupted frame
+        # are immediately eligible for garbage collection.
+        self.last_interrupt_exception = self._make_traceback_free_exception(exc)
         self.active_kv_slots = 0
         try:
             if torch.cuda.is_available():
@@ -512,6 +644,11 @@ class LlmStreamingSession:
                     torch.cuda.synchronize()
                 except Exception:
                     pass
+            if self._graph_scheduler is not None:
+                try:
+                    self._graph_scheduler.invalidate()
+                except Exception:
+                    logger.debug("Graph scheduler invalidate failed during unwind", exc_info=True)
             if release_vmm_on_interrupt and self._vmm_patcher is not None:
                 try:
                     self._vmm_patcher.partially_unload(
@@ -535,8 +672,10 @@ class LlmStreamingSession:
         raise_on_interrupt: bool = True,
         device: Optional[torch.device] = None,
         sampler_params: Optional[SamplerParams] = None,
+        cancel_event: Optional[threading.Event] = None,
+        enforce_kv_capacity: bool = False,
     ) -> dict[str, Any]:
-        """Run token-by-token streaming generation honoring ComfyUI interrupts."""
+        """Run token-by-token streaming generation honoring ComfyUI and request-local interrupts."""
         if sampling is not None and sampler_params is not None:
             raise ValueError("Pass either 'sampling' or 'sampler_params', not both.")
         if sampler_params is not None:
@@ -556,8 +695,18 @@ class LlmStreamingSession:
             )
         lm_dispatch = resolve_lm_head_dispatch(cfg)
 
+        with self._session_lock:
+            if self._active_generation:
+                raise RuntimeError(
+                    "Concurrent stream_generate() on the same LlmStreamingSession is not allowed."
+                )
+            self._active_generation = True
+            req_cancel = cancel_event if cancel_event is not None else threading.Event()
+            self._cancel_event = req_cancel
+
         self.interrupted = False
         self.last_interrupt_exception = None
+        self.last_interrupt_summary = None
         self.last_partial_result = None
         self.last_unwind_ms = 0.0
         self.generated_tokens.clear()
@@ -575,9 +724,14 @@ class LlmStreamingSession:
             for step_idx in range(int(max_new_tokens)):
                 t_step0 = time.perf_counter()
                 try:
+                    if req_cancel.is_set():
+                        raise comfy.model_management.InterruptProcessingException()
                     self._interrupt_checker()
 
-                    if self.active_kv_slots < self.max_kv_slots:
+                    if self.active_kv_slots >= self.max_kv_slots:
+                        if enforce_kv_capacity:
+                            break
+                    else:
                         self.active_kv_slots += 1
 
                     t_dec0 = time.perf_counter()
@@ -689,6 +843,9 @@ class LlmStreamingSession:
                     window_emitted = final_full
         finally:
             self.active_kv_slots = 0
+            with self._session_lock:
+                self._active_generation = False
+                self._cancel_event = None
 
         return {
             "completed": True,
@@ -740,32 +897,107 @@ def quantize_kv_int8_group64(
     clamp_finite_fp16: bool = True,
     clamp_max: float = FP16_FINITE_MAX,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reference per-group-64 INT8 KV quantizer with finite-fp16 scale safety.
+    """Reference per-group-64 INT8 KV quantizer (format ``int8_group64_fp16``).
 
+    Matches comfy-kitchen K2's finite-fp16 scale ceiling (``515.5``) so
+    ``127 * scale_fp16 <= 65468.5 <= 65504.0`` and dequantization never overflows FP16.
     Returns ``(q_int8, scale_fp16)`` where ``kv`` has last dimension divisible by 64.
     """
     if kv.shape[-1] % 64 != 0:
         raise ValueError(f"Last dimension must be divisible by 64, got shape {tuple(kv.shape)}")
     lim = _validate_positive_float_not_bool(clamp_max, "clamp_max", max_val=FP16_FINITE_MAX)
+    eff_lim = min(lim, BF16_FP16_SAFE_MAX) if kv.dtype == torch.bfloat16 else lim
     v = kv.to(torch.float32).reshape(-1, 64)
     if clamp_finite_fp16:
-        v = torch.nan_to_num(v, nan=0.0, posinf=lim, neginf=-lim)
-        v = torch.clamp(v, min=-lim, max=lim)
+        v = torch.nan_to_num(v, nan=0.0, posinf=eff_lim, neginf=-eff_lim)
+        v = torch.clamp(v, min=-eff_lim, max=eff_lim)
     else:
-        max_unclamped = FP16_FINITE_MAX * 127.0
+        max_unclamped = FP16_GROUP64_MAX_SCALE * 127.0
         v = torch.nan_to_num(v, nan=0.0, posinf=max_unclamped, neginf=-max_unclamped)
     amax = v.abs().amax(dim=-1)
-    scale_f32 = (amax * (1.0 / 127.0)).clamp(max=FP16_FINITE_MAX)
+    # Cap at 515.5 (matching kitchen K2) so scale_fp16 * 127 never rounds up to 516.0 * 127 = 65532 -> inf.
+    scale_f32 = (amax * (1.0 / 127.0)).clamp(max=FP16_GROUP64_MAX_SCALE)
     scale_f32 = torch.where(
         (amax > 0.0) & (scale_f32 < FP16_MIN_POSITIVE_SCALE),
         torch.full_like(scale_f32, FP16_MIN_POSITIVE_SCALE),
         scale_f32,
     )
-    scale_fp16 = scale_f32.to(torch.float16)
+    scale_fp16 = scale_f32.to(torch.float16).clamp(max=FP16_GROUP64_MAX_SCALE)
     scale_rt = scale_fp16.to(torch.float32)
     inv_scale = torch.where(scale_rt > 0.0, 1.0 / scale_rt, torch.zeros_like(scale_rt))
     q = torch.round(torch.clamp(v * inv_scale.unsqueeze(-1), -127.0, 127.0)).to(torch.int8)
     return q.reshape(kv.shape), scale_fp16.reshape(kv.shape[:-1] + (kv.shape[-1] // 64,))
+
+
+def quantize_kv_int8_butterfly(
+    kv: torch.Tensor,
+    *,
+    clamp_finite: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize KV directly into Butterfly GQA format (``int8_butterfly_per_token_fp32``).
+
+    Packs 4 consecutive INT8 channels into little-endian INT32 words:
+      - Input: ``[..., D]`` (e.g. ``[H, T, 256]``), ``D % 4 == 0``
+      - Output: ``(packed_int32 [..., D // 4], scale_fp32 [...])``
+    """
+    if kv.ndim < 2 or kv.shape[-1] % 4 != 0:
+        raise ValueError(
+            f"Butterfly INT8 KV requires ndim >= 2 and last dim divisible by 4, got shape {tuple(kv.shape)}"
+        )
+    v = kv.to(torch.float32)
+    if clamp_finite:
+        v = torch.nan_to_num(v, nan=0.0, posinf=FP16_FINITE_MAX, neginf=-FP16_FINITE_MAX)
+        v = torch.clamp(v, min=-FP16_FINITE_MAX, max=FP16_FINITE_MAX)
+    amax = v.abs().amax(dim=-1)
+    scale_fp32 = amax * (1.0 / 127.0)
+    inv_scale = torch.where(scale_fp32 > 0.0, 1.0 / scale_fp32, torch.zeros_like(scale_fp32))
+    q_i8 = torch.round(torch.clamp(v * inv_scale.unsqueeze(-1), -127.0, 127.0)).to(torch.int8)
+    packed_i32 = q_i8.contiguous().view(torch.int32)
+    return packed_i32, scale_fp32.contiguous()
+
+
+def dequantize_kv_int8_butterfly(
+    packed_int32: torch.Tensor,
+    scale_fp32: torch.Tensor,
+    *,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Dequantize Butterfly ``(packed_int32 [..., D // 4], scale_fp32 [...])`` KV back to float."""
+    if packed_int32.dtype != torch.int32:
+        raise ValueError(f"Expected packed_int32 dtype torch.int32, got {packed_int32.dtype}")
+    if scale_fp32.dtype != torch.float32:
+        raise ValueError(f"Expected scale_fp32 dtype torch.float32, got {scale_fp32.dtype}")
+    if packed_int32.shape[:-1] != scale_fp32.shape:
+        raise ValueError(
+            f"Shape mismatch: packed_int32 {tuple(packed_int32.shape)} vs scale_fp32 {tuple(scale_fp32.shape)}"
+        )
+    q_i8 = packed_int32.contiguous().view(torch.int8)
+    out = q_i8.to(torch.float32) * scale_fp32.unsqueeze(-1)
+    return out.to(out_dtype)
+
+
+def quantize_kv_by_format(
+    kv: torch.Tensor,
+    *,
+    format_id: str = KV_FORMAT_INT8_GROUP64_FP16,
+    clamp_finite_fp16: bool = True,
+    clamp_max: float = FP16_FINITE_MAX,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], str]:
+    """Dispatch KV quantization by explicit format ID so incompatible layouts never collide."""
+    if format_id == KV_FORMAT_FLOAT:
+        out = clamp_kv_finite_fp16(kv, enabled=clamp_finite_fp16, clamp_max=clamp_max)
+        return out, None, KV_FORMAT_FLOAT
+    if format_id == KV_FORMAT_INT8_GROUP64_FP16:
+        q, sc = quantize_kv_int8_group64(
+            kv, clamp_finite_fp16=clamp_finite_fp16, clamp_max=clamp_max
+        )
+        return q, sc, KV_FORMAT_INT8_GROUP64_FP16
+    if format_id == KV_FORMAT_INT8_BUTTERFLY_PER_TOKEN_FP32:
+        packed, sc = quantize_kv_int8_butterfly(kv, clamp_finite=clamp_finite_fp16)
+        return packed, sc, KV_FORMAT_INT8_BUTTERFLY_PER_TOKEN_FP32
+    raise ValueError(
+        f"Unsupported KV format_id: {format_id!r}; expected one of {ALLOWED_KV_FORMATS}"
+    )
 
 
 def detect_comfy_kitchen_nvfp4() -> bool:
@@ -876,13 +1108,65 @@ class GraphSegmentPlan:
         return self.end_layer - self.start_layer
 
 
+@dataclass(frozen=True)
+class GraphCaptureKey:
+    """Full execution signature keying captured CUDA Graphs (prevents stale replays)."""
+
+    segment_idx: int
+    device: str = "default"
+    model_generation: int = 0
+    storage_signature: Any = None
+    shape: Any = None
+    dtype: Any = None
+    phase: str = "decode"
+    config: Any = None
+
+
+def _normalize_hashable_config(cfg: Any) -> Any:
+    if cfg is None or isinstance(cfg, (bool, int, float, str, bytes)):
+        return cfg
+    if isinstance(cfg, torch.dtype) or isinstance(cfg, torch.device):
+        return str(cfg)
+    if isinstance(cfg, dict):
+        return tuple(sorted((str(k), _normalize_hashable_config(v)) for k, v in cfg.items()))
+    if isinstance(cfg, (list, tuple)):
+        return tuple(_normalize_hashable_config(x) for x in cfg)
+    if isinstance(cfg, set):
+        return tuple(sorted(_normalize_hashable_config(x) for x in cfg))
+    return repr(cfg)
+
+
+def _infer_input_signature(
+    inputs: Optional[Any],
+) -> tuple[Optional[str], Optional[tuple[tuple[int, int], ...]], Optional[tuple[tuple[int, ...], ...]], Optional[tuple[str, ...]]]:
+    if inputs is None:
+        return None, None, None, None
+    tensors: list[torch.Tensor] = []
+    if isinstance(inputs, torch.Tensor):
+        tensors = [inputs]
+    elif isinstance(inputs, (list, tuple)):
+        tensors = [t for t in inputs if isinstance(t, torch.Tensor)]
+    elif isinstance(inputs, dict):
+        tensors = [t for _, t in sorted(inputs.items()) if isinstance(t, torch.Tensor)]
+    if not tensors:
+        return None, None, None, None
+    devs = tuple(str(t.device) for t in tensors)
+    dev_sig = devs[0] if len(set(devs)) == 1 else "|".join(devs)
+    storage_sig = tuple((int(t.data_ptr()), int(t.numel() * t.element_size())) for t in tensors)
+    shape_sig = tuple(tuple(int(d) for d in t.shape) for t in tensors)
+    dtype_sig = tuple(str(t.dtype) for t in tensors)
+    return dev_sig, storage_sig, shape_sig, dtype_sig
+
+
 class GranularCudaGraphScheduler:
     """4-block granular CUDA-graph capture scheduler for VA-stable VMM decode.
 
     Partitions ``num_layers`` into contiguous segments of ``block_size`` layers
-    (default ``4``) so each segment can be captured and replayed independently
-    while respecting VMM slab boundaries and eager fallback on CPU or dynamic
-    control-flow steps.
+    (default ``4``) and keys every captured graph handle by
+    ``(segment_idx, device, model_generation, storage_signature, shape, dtype, phase, config)``
+    so batch/shape/phase/storage transitions (e.g. ``M=1 -> 8 -> 32``) never replay
+    stale graphs. Offload/reload cycles bump ``model_generation`` and invalidate
+    all cached handles.
     """
 
     def __init__(
@@ -891,10 +1175,14 @@ class GranularCudaGraphScheduler:
         *,
         block_size: int = DEFAULT_CUDA_GRAPH_BLOCK_SIZE,
         enabled: bool = True,
+        max_cached_graphs: int = 64,
     ) -> None:
         self.num_layers: int = _validate_int_not_bool(num_layers, "num_layers", min_val=1)
         self.block_size: int = _validate_int_not_bool(block_size, "block_size", min_val=1)
         self.enabled: bool = bool(enabled)
+        self.max_cached_graphs: int = _validate_int_not_bool(
+            max_cached_graphs, "max_cached_graphs", min_val=1
+        )
         segments: list[GraphSegmentPlan] = []
         seg_idx = 0
         for start in range(0, self.num_layers, self.block_size):
@@ -902,21 +1190,111 @@ class GranularCudaGraphScheduler:
             segments.append(GraphSegmentPlan(segment_idx=seg_idx, start_layer=start, end_layer=end))
             seg_idx += 1
         self.segments: tuple[GraphSegmentPlan, ...] = tuple(segments)
-        self._captured: dict[int, Any] = {}
+        self._captured: dict[GraphCaptureKey, Any] = {}
+        self._model_generation: int = 0
         self.capture_count: int = 0
         self.replay_count: int = 0
         self.eager_fallback_count: int = 0
+        self.invalidation_count: int = 0
 
-    def is_captured(self, segment_idx: int) -> bool:
-        return int(segment_idx) in self._captured
+    @property
+    def model_generation(self) -> int:
+        return self._model_generation
+
+    def make_key(
+        self,
+        segment_idx: int,
+        *,
+        device: Optional[Any] = None,
+        model_generation: Optional[int] = None,
+        storage_signature: Optional[Any] = None,
+        shape: Optional[Any] = None,
+        dtype: Optional[Any] = None,
+        phase: str = "decode",
+        config: Optional[Any] = None,
+        inputs: Optional[Any] = None,
+    ) -> GraphCaptureKey:
+        inf_dev, inf_storage, inf_shape, inf_dtype = _infer_input_signature(inputs)
+        eff_dev = str(device) if device is not None else (inf_dev if inf_dev is not None else "default")
+        eff_gen = (
+            self._model_generation
+            if model_generation is None
+            else (self._model_generation, int(model_generation))
+        )
+        eff_storage = (
+            _normalize_hashable_config(storage_signature)
+            if storage_signature is not None
+            else inf_storage
+        )
+        eff_shape = _normalize_hashable_config(shape) if shape is not None else inf_shape
+        eff_dtype = _normalize_hashable_config(dtype) if dtype is not None else inf_dtype
+        eff_cfg = _normalize_hashable_config(config)
+        return GraphCaptureKey(
+            segment_idx=int(segment_idx),
+            device=eff_dev,
+            model_generation=eff_gen,  # type: ignore[arg-type]
+            storage_signature=eff_storage,
+            shape=eff_shape,
+            dtype=eff_dtype,
+            phase=str(phase),
+            config=eff_cfg,
+        )
+
+    def is_captured(
+        self,
+        segment_idx: int,
+        *,
+        key: Optional[GraphCaptureKey] = None,
+        device: Optional[Any] = None,
+        model_generation: Optional[int] = None,
+        storage_signature: Optional[Any] = None,
+        shape: Optional[Any] = None,
+        dtype: Optional[Any] = None,
+        phase: Optional[str] = None,
+        config: Optional[Any] = None,
+        inputs: Optional[Any] = None,
+    ) -> bool:
+        if key is not None:
+            return key in self._captured
+        if any(
+            x is not None
+            for x in (device, model_generation, storage_signature, shape, dtype, phase, config, inputs)
+        ):
+            k = self.make_key(
+                segment_idx,
+                device=device,
+                model_generation=model_generation,
+                storage_signature=storage_signature,
+                shape=shape,
+                dtype=dtype,
+                phase="decode" if phase is None else phase,
+                config=config,
+                inputs=inputs,
+            )
+            return k in self._captured
+        seg_i = int(segment_idx)
+        return any(k.segment_idx == seg_i for k in self._captured)
 
     def invalidate(self, segment_idx: Optional[int] = None) -> int:
-        """Invalidate one segment (or all segments when ``segment_idx is None``)."""
+        """Invalidate all captured graphs for ``segment_idx`` (or all segments if ``None``)."""
         if segment_idx is None:
             n = len(self._captured)
             self._captured.clear()
+            self.invalidation_count += n
             return n
-        return 1 if self._captured.pop(int(segment_idx), None) is not None else 0
+        seg_i = int(segment_idx)
+        keys = [k for k in self._captured if k.segment_idx == seg_i]
+        for k in keys:
+            self._captured.pop(k, None)
+        self.invalidation_count += len(keys)
+        return len(keys)
+
+    def invalidate_on_offload(self) -> int:
+        """Bump ``model_generation`` and drop all captured graphs on model offload/reload."""
+        self._model_generation += 1
+        return self.invalidate(None)
+
+    on_offload_or_reload = invalidate_on_offload
 
     @staticmethod
     def _invoke_graph_handle(handle: Any) -> Any:
@@ -933,27 +1311,57 @@ class GranularCudaGraphScheduler:
         *,
         can_capture: bool = True,
         capture_fn: Optional[Callable[[GraphSegmentPlan, Callable[[GraphSegmentPlan], Any]], Any]] = None,
+        device: Optional[Any] = None,
+        model_generation: Optional[int] = None,
+        storage_signature: Optional[Any] = None,
+        shape: Optional[Any] = None,
+        dtype: Optional[Any] = None,
+        phase: str = "decode",
+        config: Optional[Any] = None,
+        inputs: Optional[Any] = None,
+        refresh_inputs_fn: Optional[Callable[[], None]] = None,
     ) -> tuple[Any, str]:
-        """Execute one segment, capturing on first eligible call and replaying thereafter.
+        """Execute one segment, capturing per full execution signature and replaying on exact hit.
 
         When ``capture_fn is None``, always runs eagerly (never caching a stale
         closure over step 0). When ``capture_fn`` is provided, it must record a
-        graph handle (callable or exposing ``.replay()``) without executing the
-        step's side effects, and the scheduler invokes the handle once on the
-        capture step and once on each subsequent replay.
+        graph handle (callable or exposing ``.replay()``) keyed by the full
+        ``(segment_idx, device, model_generation, storage_signature, shape, dtype, phase, config)``
+        signature. If ``refresh_inputs_fn`` is provided, it is invoked prior to
+        each capture/replay invocation so static input buffers stay current.
         """
         seg = self.segments[int(segment_idx)]
         if not self.enabled or not can_capture or capture_fn is None:
             self.eager_fallback_count += 1
             return fn(seg), "eager"
 
-        graph_handle = self._captured.get(seg.segment_idx)
+        key = self.make_key(
+            seg.segment_idx,
+            device=device,
+            model_generation=model_generation,
+            storage_signature=storage_signature,
+            shape=shape,
+            dtype=dtype,
+            phase=phase,
+            config=config,
+            inputs=inputs,
+        )
+
+        graph_handle = self._captured.get(key)
         if graph_handle is not None:
+            if refresh_inputs_fn is not None:
+                refresh_inputs_fn()
             self.replay_count += 1
             return self._invoke_graph_handle(graph_handle), "replay"
 
+        if len(self._captured) >= self.max_cached_graphs:
+            oldest = next(iter(self._captured))
+            self._captured.pop(oldest, None)
+
+        if refresh_inputs_fn is not None:
+            refresh_inputs_fn()
         handle = capture_fn(seg, fn)
-        self._captured[seg.segment_idx] = handle
+        self._captured[key] = handle
         self.capture_count += 1
         return self._invoke_graph_handle(handle), "capture"
 
@@ -963,9 +1371,11 @@ class GranularCudaGraphScheduler:
             "block_size": self.block_size,
             "num_segments": len(self.segments),
             "captured_segments": len(self._captured),
+            "model_generation": self._model_generation,
             "capture_count": self.capture_count,
             "replay_count": self.replay_count,
             "eager_fallback_count": self.eager_fallback_count,
+            "invalidation_count": self.invalidation_count,
         }
 
 

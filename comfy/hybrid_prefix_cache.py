@@ -99,6 +99,23 @@ def prefix_caches_release_memory(
 evict_registered_prefix_caches = prefix_caches_release_memory
 
 
+def registered_prefix_cache_bytes(
+    *,
+    device: Optional[torch.device | int | str] = None,
+) -> int:
+    """Return total resident bytes across all live :class:`HybridPrefixCache` instances."""
+    target_dev = _normalize_target_device(device)
+    total = 0
+    for cache in _snapshot_live_caches():
+        with cache._lock:
+            if target_dev is None:
+                total += int(cache._total_bytes)
+            else:
+                for snap in cache._entries.values():
+                    total += int(snap.device_size_bytes(target_dev))
+    return total
+
+
 def prefix_caches_evict_all() -> int:
     """Explicitly clear all live :class:`HybridPrefixCache` instances."""
     live = _snapshot_live_caches()
@@ -184,20 +201,37 @@ class HybridPrefixSnapshot:
     d_pos: int = 0
     d_old_pos: int = 0
     has_ple_hist: bool = True
+    qsa_k_scale_prefix: Optional[torch.Tensor] = None
+    qsa_v_scale_prefix: Optional[torch.Tensor] = None
+    qsa_indexer_k_raw: Optional[torch.Tensor] = None
+    qsa_indexer_k_pooled: Optional[torch.Tensor] = None
+    qsa_positions: Optional[torch.Tensor] = None
+    ple_token_history: Optional[tuple[int, ...]] = None
+    kv_layout_id: str = "float"
+    model_fingerprint: str = ""
+    extra_state_tensors: dict[str, torch.Tensor] = field(default_factory=dict)
     _ready_events: dict[int, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def _iter_tensors(self) -> tuple[Optional[torch.Tensor], ...]:
-        return (
+        base: tuple[Optional[torch.Tensor], ...] = (
             self.gdn_states,
             self.gdn_conv_live,
             self.ple_conv_live,
             self.qsa_k_prefix,
             self.qsa_v_prefix,
+            self.qsa_k_scale_prefix,
+            self.qsa_v_scale_prefix,
+            self.qsa_indexer_k_raw,
+            self.qsa_indexer_k_pooled,
+            self.qsa_positions,
             self.gdn_W_bank,
             self.gdn_K_bank,
             self.gdn_lg_bank,
             self.d_acc_path,
         )
+        if not self.extra_state_tensors:
+            return base
+        return base + tuple(self.extra_state_tensors.values())
 
     def size_bytes(self) -> int:
         return sum(_tensor_nbytes(t) for t in self._iter_tensors())
@@ -313,6 +347,19 @@ class HybridPrefixSnapshot:
             d_pos=int(self.d_pos),
             d_old_pos=int(self.d_old_pos),
             has_ple_hist=bool(self.has_ple_hist),
+            qsa_k_scale_prefix=_clone_optional(self.qsa_k_scale_prefix),
+            qsa_v_scale_prefix=_clone_optional(self.qsa_v_scale_prefix),
+            qsa_indexer_k_raw=_clone_optional(self.qsa_indexer_k_raw),
+            qsa_indexer_k_pooled=_clone_optional(self.qsa_indexer_k_pooled),
+            qsa_positions=_clone_optional(self.qsa_positions),
+            ple_token_history=(
+                None if self.ple_token_history is None else tuple(int(t) for t in self.ple_token_history)
+            ),
+            kv_layout_id=str(self.kv_layout_id),
+            model_fingerprint=str(self.model_fingerprint),
+            extra_state_tensors={
+                k: _clone_detached(v) for k, v in self.extra_state_tensors.items()
+            },
         )
 
 
@@ -477,11 +524,32 @@ class HybridPrefixCache:
         with self._lock:
             return key in self._entries
 
+    def _evict_for_capacity_locked(self, needed_bytes: int, *, replace_key: Optional[str] = None) -> None:
+        if replace_key is not None:
+            existing = self._entries.pop(replace_key, None)
+            if existing is not None:
+                self._total_bytes -= self._entry_bytes.pop(replace_key, existing.size_bytes())
+                prev_cuda = self._entry_cuda_bytes.pop(replace_key, existing.cuda_size_bytes())
+                self._entry_namespaces.pop(replace_key, None)
+                self._total_cuda_bytes -= prev_cuda
+
+        while self._entries and (
+            len(self._entries) >= self.max_entries
+            or self._total_bytes + needed_bytes > self.max_bytes
+        ):
+            ev_key, evicted = self._entries.popitem(last=False)
+            self._total_bytes -= self._entry_bytes.pop(ev_key, evicted.size_bytes())
+            ev_cuda = self._entry_cuda_bytes.pop(ev_key, evicted.cuda_size_bytes())
+            self._entry_namespaces.pop(ev_key, None)
+            self._total_cuda_bytes -= ev_cuda
+            self.evictions += 1
+
     def _insert_snapshot(
         self,
         snap: HybridPrefixSnapshot,
         *,
         namespace: str = "",
+        return_clone: bool = True,
     ) -> HybridPrefixSnapshot:
         snap_bytes = snap.size_bytes()
         snap_cuda_bytes = snap.cuda_size_bytes()
@@ -494,31 +562,14 @@ class HybridPrefixCache:
         snap.record_ready_events()
 
         with self._lock:
-            existing = self._entries.pop(snap.prefix_key, None)
-            if existing is not None:
-                self._total_bytes -= self._entry_bytes.pop(snap.prefix_key, existing.size_bytes())
-                prev_cuda = self._entry_cuda_bytes.pop(snap.prefix_key, existing.cuda_size_bytes())
-                self._entry_namespaces.pop(snap.prefix_key, None)
-                self._total_cuda_bytes -= prev_cuda
-
-            while self._entries and (
-                len(self._entries) >= self.max_entries
-                or self._total_bytes + snap_bytes > self.max_bytes
-            ):
-                ev_key, evicted = self._entries.popitem(last=False)
-                self._total_bytes -= self._entry_bytes.pop(ev_key, evicted.size_bytes())
-                ev_cuda = self._entry_cuda_bytes.pop(ev_key, evicted.cuda_size_bytes())
-                self._entry_namespaces.pop(ev_key, None)
-                self._total_cuda_bytes -= ev_cuda
-                self.evictions += 1
-
+            self._evict_for_capacity_locked(snap_bytes, replace_key=snap.prefix_key)
             self._entries[snap.prefix_key] = snap
             self._entry_bytes[snap.prefix_key] = snap_bytes
             self._entry_cuda_bytes[snap.prefix_key] = snap_cuda_bytes
             self._entry_namespaces[snap.prefix_key] = namespace
             self._total_bytes += snap_bytes
             self._total_cuda_bytes += snap_cuda_bytes
-            return snap.clone()
+            return snap.clone() if return_clone else snap
 
     def snapshot(
         self,
@@ -540,27 +591,40 @@ class HybridPrefixCache:
         d_pos: Optional[int] = None,
         d_old_pos: int = 0,
         has_ple_hist: bool = True,
+        qsa_k_scale_prefix: Optional[torch.Tensor] = None,
+        qsa_v_scale_prefix: Optional[torch.Tensor] = None,
+        qsa_indexer_k_raw: Optional[torch.Tensor] = None,
+        qsa_indexer_k_pooled: Optional[torch.Tensor] = None,
+        qsa_positions: Optional[torch.Tensor] = None,
+        ple_token_history: Optional[Sequence[int]] = None,
+        kv_layout_id: str = "float",
+        model_fingerprint: str = "",
+        extra_state_tensors: Optional[dict[str, torch.Tensor]] = None,
         namespace: Optional[str] = None,
         engine: Any = None,
         weight_fingerprint: Optional[str] = None,
+        return_clone: bool = True,
     ) -> HybridPrefixSnapshot:
-        """Clone & store a hybrid prefix snapshot under its blake2b token key.
-
-        Pre-checks total byte size against ``max_bytes`` before cloning, and returns
-        a detached clone so callers cannot mutate cached tensors.
-        """
+        """Reserve capacity, clone & store a complete hybrid prefix snapshot under its blake2b token key."""
         if int(n_acc) < 0:
             raise ValueError(f"n_acc must be >= 0, got {n_acc!r}")
+        extra_map = extra_state_tensors or {}
         est_bytes = (
             _tensor_nbytes(gdn_states)
             + _tensor_nbytes(gdn_conv_live)
             + _tensor_nbytes(ple_conv_live)
             + _tensor_nbytes(qsa_k_prefix)
             + _tensor_nbytes(qsa_v_prefix)
+            + _tensor_nbytes(qsa_k_scale_prefix)
+            + _tensor_nbytes(qsa_v_scale_prefix)
+            + _tensor_nbytes(qsa_indexer_k_raw)
+            + _tensor_nbytes(qsa_indexer_k_pooled)
+            + _tensor_nbytes(qsa_positions)
             + _tensor_nbytes(gdn_W_bank)
             + _tensor_nbytes(gdn_K_bank)
             + _tensor_nbytes(gdn_lg_bank)
             + _tensor_nbytes(d_acc_path)
+            + sum(_tensor_nbytes(v) for v in extra_map.values())
         )
         if est_bytes > self.max_bytes:
             raise MemoryError(
@@ -570,7 +634,11 @@ class HybridPrefixCache:
         resolved_ns = self._resolve_namespace(
             namespace, engine=engine, weight_fingerprint=weight_fingerprint
         )
+        eff_fp = str(model_fingerprint or weight_fingerprint or resolved_ns)
         key = self.make_key(prefix_ids, namespace=resolved_ns)
+        # Reserve capacity BEFORE cloning to avoid 2x peak memory spikes near max_bytes.
+        with self._lock:
+            self._evict_for_capacity_locked(est_bytes, replace_key=key)
         snap = HybridPrefixSnapshot(
             prefix_len=prefix_len,
             prefix_key=key,
@@ -590,8 +658,19 @@ class HybridPrefixCache:
             d_pos=prefix_len if d_pos is None else int(d_pos),
             d_old_pos=int(d_old_pos),
             has_ple_hist=bool(has_ple_hist),
+            qsa_k_scale_prefix=_clone_optional(qsa_k_scale_prefix),
+            qsa_v_scale_prefix=_clone_optional(qsa_v_scale_prefix),
+            qsa_indexer_k_raw=_clone_optional(qsa_indexer_k_raw),
+            qsa_indexer_k_pooled=_clone_optional(qsa_indexer_k_pooled),
+            qsa_positions=_clone_optional(qsa_positions),
+            ple_token_history=(
+                None if ple_token_history is None else tuple(int(t) for t in ple_token_history)
+            ),
+            kv_layout_id=str(kv_layout_id),
+            model_fingerprint=eff_fp,
+            extra_state_tensors={k: _clone_detached(v) for k, v in extra_map.items()},
         )
-        return self._insert_snapshot(snap, namespace=resolved_ns)
+        return self._insert_snapshot(snap, namespace=resolved_ns, return_clone=return_clone)
 
     def restore(
         self,
@@ -670,6 +749,55 @@ class HybridPrefixCache:
         gdn_lg = eng.gdn_lg_banks[:, prev_bank, :n_acc] if hasattr(eng, "gdn_lg_banks") else None
         acc_path = eng.d_acc_path[:n_acc] if hasattr(eng, "d_acc_path") else None
 
+        def _slice_seq_tensor(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+            if t is None:
+                return None
+            if t.ndim >= 3 and t.shape[2] >= prefix_len:
+                return t[:, :, :prefix_len, ...] if t.ndim >= 4 else t[:, :, :prefix_len]
+            if t.ndim == 2 and t.shape[1] >= prefix_len:
+                return t[:, :prefix_len]
+            if t.ndim == 1 and t.shape[0] >= prefix_len:
+                return t[:prefix_len]
+            return t
+
+        k_scale_src = getattr(eng, "qsa_k_scale", None)
+        if k_scale_src is None:
+            k_scale_src = getattr(eng, "qsa_k_scales", None)
+        v_scale_src = getattr(eng, "qsa_v_scale", None)
+        if v_scale_src is None:
+            v_scale_src = getattr(eng, "qsa_v_scales", None)
+        idx_raw_src = getattr(eng, "qsa_indexer_k_raw", None)
+        if idx_raw_src is None:
+            idx_raw_src = getattr(eng, "indexer_k_raw", None)
+        idx_pooled_src = getattr(eng, "qsa_indexer_k_pooled", None)
+        if idx_pooled_src is None:
+            idx_pooled_src = getattr(eng, "indexer_k_pooled", None)
+        if idx_pooled_src is None:
+            idx_pooled_src = getattr(eng, "k_pool", None)
+        pos_src = getattr(eng, "qsa_positions", None)
+        if pos_src is None:
+            pos_src = getattr(eng, "positions", None)
+        ple_tok_hist_raw = getattr(eng, "ple_token_history", None)
+        if ple_tok_hist_raw is None:
+            ple_tok_hist_raw = getattr(eng, "token_history", None)
+        ple_tok_hist = (
+            tuple(int(x) for x in ple_tok_hist_raw) if ple_tok_hist_raw is not None else None
+        )
+        kv_layout_id = str(getattr(eng, "kv_layout_id", "float"))
+        model_fp = str(
+            weight_fingerprint
+            or getattr(eng, "model_fingerprint", "")
+            or getattr(eng, "weight_fingerprint", "")
+        )
+        extra_state: dict[str, torch.Tensor] = {}
+        state_tensors_fn = getattr(eng, "state_tensors", None)
+        if callable(state_tensors_fn):
+            raw_state = state_tensors_fn()
+            if isinstance(raw_state, dict):
+                for sk, sv in raw_state.items():
+                    if isinstance(sv, torch.Tensor):
+                        extra_state[str(sk)] = sv
+
         resolved_ns = self._resolve_engine_namespace(eng, namespace, weight_fingerprint)
 
         def _capture() -> HybridPrefixSnapshot:
@@ -691,6 +819,15 @@ class HybridPrefixCache:
                 d_pos=d_pos,
                 d_old_pos=d_old_pos,
                 has_ple_hist=has_ple_hist,
+                qsa_k_scale_prefix=_slice_seq_tensor(k_scale_src),
+                qsa_v_scale_prefix=_slice_seq_tensor(v_scale_src),
+                qsa_indexer_k_raw=_slice_seq_tensor(idx_raw_src),
+                qsa_indexer_k_pooled=idx_pooled_src,
+                qsa_positions=_slice_seq_tensor(pos_src),
+                ple_token_history=ple_tok_hist,
+                kv_layout_id=kv_layout_id,
+                model_fingerprint=model_fp or resolved_ns,
+                extra_state_tensors=extra_state,
                 namespace=resolved_ns,
             )
 
@@ -757,6 +894,56 @@ class HybridPrefixCache:
             cls._validate_tensor_match(
                 "d_acc_path", eng.d_acc_path[:snap.n_acc], snap.d_acc_path
             )
+        eng_layout = str(getattr(eng, "kv_layout_id", "float"))
+        if eng_layout != snap.kv_layout_id:
+            raise ValueError(
+                f"KV layout mismatch: engine {eng_layout!r} != snapshot {snap.kv_layout_id!r}"
+            )
+        eng_fp = str(
+            getattr(eng, "model_fingerprint", "") or getattr(eng, "weight_fingerprint", "")
+        )
+        if eng_fp and snap.model_fingerprint and eng_fp != snap.model_fingerprint:
+            raise ValueError(
+                f"Model fingerprint mismatch: engine {eng_fp!r} != snapshot {snap.model_fingerprint!r}"
+            )
+
+        def _slice_dst(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+            if dst.shape == src.shape:
+                return dst
+            if dst.ndim == src.ndim and dst.ndim >= 3 and dst.shape[2] >= prefix_len and src.shape[2] == prefix_len:
+                return dst[:, :, :prefix_len, ...] if dst.ndim >= 4 else dst[:, :, :prefix_len]
+            if dst.ndim == src.ndim == 2 and dst.shape[1] >= prefix_len and src.shape[1] == prefix_len:
+                return dst[:, :prefix_len]
+            if dst.ndim == src.ndim == 1 and dst.shape[0] >= prefix_len and src.shape[0] == prefix_len:
+                return dst[:prefix_len]
+            return dst
+
+        for attr_names, snap_tensor, label in (
+            (("qsa_k_scale", "qsa_k_scales"), snap.qsa_k_scale_prefix, "qsa_k_scale"),
+            (("qsa_v_scale", "qsa_v_scales"), snap.qsa_v_scale_prefix, "qsa_v_scale"),
+            (("qsa_indexer_k_raw", "indexer_k_raw"), snap.qsa_indexer_k_raw, "qsa_indexer_k_raw"),
+            (("qsa_indexer_k_pooled", "indexer_k_pooled", "k_pool"), snap.qsa_indexer_k_pooled, "qsa_indexer_k_pooled"),
+            (("qsa_positions", "positions"), snap.qsa_positions, "qsa_positions"),
+        ):
+            eng_tensor = None
+            for an in attr_names:
+                eng_tensor = getattr(eng, an, None)
+                if eng_tensor is not None:
+                    break
+            if snap_tensor is not None:
+                if eng_tensor is None:
+                    raise ValueError(f"Engine missing required state tensor {label!r} present in snapshot")
+                cls._validate_tensor_match(label, _slice_dst(eng_tensor, snap_tensor), snap_tensor)
+            elif eng_tensor is not None:
+                raise ValueError(f"Snapshot missing required state tensor {label!r} present on engine")
+
+        if snap.extra_state_tensors:
+            state_tensors_fn = getattr(eng, "state_tensors", None)
+            eng_state = state_tensors_fn() if callable(state_tensors_fn) else None
+            if isinstance(eng_state, dict):
+                for sk, sv in snap.extra_state_tensors.items():
+                    if sk in eng_state and isinstance(eng_state[sk], torch.Tensor):
+                        cls._validate_tensor_match(f"state_tensors[{sk}]", eng_state[sk], sv)
 
     def restore_to_engine(
         self,
@@ -814,6 +1001,37 @@ class HybridPrefixCache:
                 eng.d_old_pos.fill_(snap_copy.d_old_pos)
             eng.qsa_k[:, :, :prefix_len, :].copy_(snap_copy.qsa_k_prefix)
             eng.qsa_v[:, :, :prefix_len, :].copy_(snap_copy.qsa_v_prefix)
+
+            def _copy_state(attr_names: tuple[str, ...], src: Optional[torch.Tensor]) -> None:
+                if src is None:
+                    return
+                for an in attr_names:
+                    dst = getattr(eng, an, None)
+                    if dst is not None:
+                        if dst.shape == src.shape:
+                            dst.copy_(src)
+                        elif dst.ndim == src.ndim and dst.ndim >= 3 and src.shape[2] == prefix_len:
+                            (dst[:, :, :prefix_len, ...] if dst.ndim >= 4 else dst[:, :, :prefix_len]).copy_(src)
+                        elif dst.ndim == src.ndim == 2 and src.shape[1] == prefix_len:
+                            dst[:, :prefix_len].copy_(src)
+                        elif dst.ndim == src.ndim == 1 and src.shape[0] == prefix_len:
+                            dst[:prefix_len].copy_(src)
+                        else:
+                            dst.copy_(src)
+                        return
+
+            _copy_state(("qsa_k_scale", "qsa_k_scales"), snap_copy.qsa_k_scale_prefix)
+            _copy_state(("qsa_v_scale", "qsa_v_scales"), snap_copy.qsa_v_scale_prefix)
+            _copy_state(("qsa_indexer_k_raw", "indexer_k_raw"), snap_copy.qsa_indexer_k_raw)
+            _copy_state(("qsa_indexer_k_pooled", "indexer_k_pooled", "k_pool"), snap_copy.qsa_indexer_k_pooled)
+            _copy_state(("qsa_positions", "positions"), snap_copy.qsa_positions)
+            if snap_copy.extra_state_tensors:
+                state_tensors_fn = getattr(eng, "state_tensors", None)
+                eng_state = state_tensors_fn() if callable(state_tensors_fn) else None
+                if isinstance(eng_state, dict):
+                    for sk, sv in snap_copy.extra_state_tensors.items():
+                        if sk in eng_state and isinstance(eng_state[sk], torch.Tensor):
+                            eng_state[sk].copy_(sv)
             if valid_ple_hist and hasattr(eng, "ple_hist_gpu"):
                 eng.ple_hist_gpu[0] = snap_copy.ple_hist[0]
                 eng.ple_hist_gpu[1] = snap_copy.ple_hist[1]
@@ -831,6 +1049,11 @@ class HybridPrefixCache:
         if valid_ple_hist and hasattr(eng, "uva_ple_hist"):
             eng.uva_ple_hist[0] = snap_copy.ple_hist[0]
             eng.uva_ple_hist[1] = snap_copy.ple_hist[1]
+        if snap_copy.ple_token_history is not None:
+            if hasattr(eng, "ple_token_history"):
+                eng.ple_token_history = list(snap_copy.ple_token_history)
+            if hasattr(eng, "token_history"):
+                eng.token_history = list(snap_copy.ple_token_history)
 
         restore_ms = (time.perf_counter() - t0) * 1000.0
         return snap_copy, restore_ms

@@ -141,6 +141,7 @@ class DraftProposal:
     draft_logits: Optional[torch.Tensor] = None  # [B, K, V] bf16/fp32 (None for deterministic/greedy drafters)
     q_is_sparse_miss: Optional[torch.Tensor] = None  # [B, K] bool/uint8 optional sparse-hit mask
     draft_ms: float = 0.0
+    is_deterministic: bool = False  # True when draft_tok_ids were chosen deterministically (argmax / n-gram)
 
 
 class DraftModelAdapter(Protocol):
@@ -260,6 +261,7 @@ class MtpHeadDraftAdapter:
             draft_tok_ids=torch.cat(draft_ids_list, dim=1),
             draft_logits=torch.cat(draft_logits_list, dim=1),
             draft_ms=draft_ms,
+            is_deterministic=True,
         )
 
     def on_accept(self, accepted_tokens: torch.Tensor, accepted_count: int) -> None:
@@ -313,7 +315,12 @@ class RingNgramDraftAdapter:
                         proposed[j] = int(tok)
                     break
         draft_ids = torch.tensor(proposed, device=device, dtype=torch.long).unsqueeze(0).expand(batch, -1).contiguous()
-        return DraftProposal(draft_tok_ids=draft_ids, draft_logits=None, draft_ms=(time.perf_counter() - t0) * 1000.0)
+        return DraftProposal(
+            draft_tok_ids=draft_ids,
+            draft_logits=None,
+            draft_ms=(time.perf_counter() - t0) * 1000.0,
+            is_deterministic=True,
+        )
 
     def on_accept(self, accepted_tokens: torch.Tensor, accepted_count: int) -> None:
         if accepted_count > 0:
@@ -347,7 +354,7 @@ class HybridStateCheckpointer:
         self._caches = list(caches)
         self._snapshot_fn = snapshot_fn
         self._restore_fn = restore_fn
-        self._saved_linear: list[tuple[Any, Any]] = []
+        self._saved_linear: list[tuple[Any, Any, int]] = []
         self._saved_indices: list[tuple[Any, int]] = []
         self._saved_custom: Any = None
 
@@ -356,28 +363,64 @@ class HybridStateCheckpointer:
         self._saved_indices.clear()
         for kv in self._caches:
             if hasattr(kv, "checkpoint_state") and callable(kv.checkpoint_state):
-                self._saved_linear.append((kv, kv.checkpoint_state()))
+                base_idx = int(getattr(kv, "index", 0))
+                self._saved_linear.append((kv, kv.checkpoint_state(), base_idx))
             elif hasattr(kv, "index"):
                 self._saved_indices.append((kv, int(kv.index)))
         if self._snapshot_fn is not None:
             self._saved_custom = self._snapshot_fn()
 
-    def commit_or_rollback(self, *, accepted_draft_count: int, total_draft_k: int) -> None:
-        """Advance state by ``accepted_draft_count + 1`` tokens and discard rejected suffix."""
+    def restore_all(self) -> None:
+        """Transactionally restore all caches to their exact pre-step checkpoint."""
+        for kv, saved, base_idx in self._saved_linear:
+            if hasattr(kv, "restore_state") and callable(kv.restore_state):
+                kv.restore_state(saved)
+            elif hasattr(kv, "index"):
+                kv.index = base_idx
+        for kv, base_idx in self._saved_indices:
+            kv.index = base_idx
+        if self._restore_fn is not None:
+            self._restore_fn(self._saved_custom, 0)
+
+    def commit_or_rollback(
+        self,
+        *,
+        accepted_draft_count: int,
+        total_draft_k: int,
+        path: Optional[Sequence[int]] = None,
+    ) -> None:
+        """Advance state by ``accepted_draft_count + 1`` tokens and discard rejected suffix.
+
+        Matches ComfyUI's real ``LinearKV`` and ``FixedKVState`` ``commit_path(base, path)``
+        ABI: skips unnecessary compaction on full-accept linear chains and passes
+        ``(base_index, list(path))`` when compacting non-linear tree paths.
+        """
         accepted_total = int(accepted_draft_count) + 1
-        rejected = int(total_draft_k) - int(accepted_draft_count)
-        for kv, saved in self._saved_linear:
-            if rejected == 0:
-                if hasattr(kv, "commit_path"):
-                    kv.commit_path(list(range(accepted_total)))
-            else:
-                if hasattr(kv, "rollback"):
+        if accepted_total <= 0:
+            self.restore_all()
+            return
+        rejected = max(0, int(total_draft_k) - int(accepted_draft_count))
+        is_linear_identity = path is None or list(path) == list(range(len(path)))
+        for kv, saved, base_idx in self._saved_linear:
+            if path is not None and not is_linear_identity:
+                if hasattr(kv, "commit_path") and callable(kv.commit_path):
+                    kv.commit_path(base_idx, list(path))
+                if rejected > 0 and hasattr(kv, "rollback") and callable(kv.rollback):
                     kv.rollback(rejected)
-                elif hasattr(kv, "restore_state"):
+            elif rejected == 0:
+                # Full-accept linear chain: rows 0..accepted_total-1 are already contiguous,
+                # matching ComfyUI Qwen35 LinearKV / FixedKVState semantics (no compaction needed).
+                pass
+            else:
+                if hasattr(kv, "rollback") and callable(kv.rollback):
+                    kv.rollback(rejected)
+                elif hasattr(kv, "restore_state") and callable(kv.restore_state):
                     kv.restore_state(saved)
         for kv, base_idx in self._saved_indices:
+            if path is not None and not is_linear_identity and hasattr(kv, "commit_path") and callable(kv.commit_path):
+                kv.commit_path(base_idx, list(path))
             kv.index = base_idx + accepted_total
-        if self._restore_fn is not None and rejected > 0:
+        if self._restore_fn is not None and (rejected > 0 or not is_linear_identity):
             self._restore_fn(self._saved_custom, accepted_total)
 
 
@@ -415,53 +458,172 @@ def _sample_from_probs(probs: torch.Tensor, *, temperature: float, top_p: float,
     return torch.multinomial(p, num_samples=1, generator=generator).squeeze(-1)
 
 
+def _philox4x32_10_u0(c0: int, c1: int, c2: int, c3: int, k0: int, k1: int) -> float:
+    """Standard Philox4x32-10 uniform float in (0, 1) matching comfy_kitchen #404."""
+    m0 = 0xD2511F53
+    m1 = 0xCD9E8D57
+    w0 = 0x9E3779B9
+    w1 = 0xBB67AE85
+    mask = 0xFFFFFFFF
+    c0 &= mask
+    c1 &= mask
+    c2 &= mask
+    c3 &= mask
+    k0 &= mask
+    k1 &= mask
+    for _ in range(10):
+        p0 = m0 * c0
+        hi0, lo0 = (p0 >> 32) & mask, p0 & mask
+        p1 = m1 * c2
+        hi1, lo1 = (p1 >> 32) & mask, p1 & mask
+        c0 = (hi1 ^ c1 ^ k0) & mask
+        c1 = lo1
+        c2 = (hi0 ^ c3 ^ k1) & mask
+        c3 = lo0
+        k0 = (k0 + w0) & mask
+        k1 = (k1 + w1) & mask
+    return float(c0 >> 9) * (1.0 / 8388608.0) + (1.0 / 16777216.0)
+
+
+def _is_capability_fallback_error(exc: BaseException) -> bool:
+    """Return True ONLY when ``exc`` indicates a backend capability/hardware unavailability error."""
+    if isinstance(exc, NotImplementedError):
+        return True
+    name = type(exc).__name__
+    if name in ("BackendNotFoundError", "BackendNotImplementedError"):
+        return True
+    if name == "NoCapableBackendError":
+        failures = getattr(exc, "failures", None)
+        if isinstance(failures, dict) and failures:
+            msg_all = " ".join(str(v).lower() for v in failures.values())
+        else:
+            msg_all = str(exc).lower()
+        cap_tokens = (
+            "compute capability",
+            "min_compute_capability",
+            "sm_120",
+            "sm120",
+            "device",
+            "not available",
+            "unavailable",
+            "not supported on",
+            "requires cuda",
+        )
+        # Do NOT swallow shape/dtype/value validation errors as capability failures
+        invalid_tokens = ("shape", "dtype", "must be", "expected [", "identical shapes", "temperature")
+        if any(t in msg_all for t in invalid_tokens) and not any(t in msg_all for t in cap_tokens):
+            return False
+        return any(t in msg_all for t in cap_tokens)
+    return False
+
+
+def _filter_target_top_p(p_logits: torch.Tensor, top_p: float) -> torch.Tensor:
+    """Target softmax + top-p filtering matching #404 (double-precision weights, stable sort)."""
+    p_max = p_logits.max()
+    w_p64 = torch.exp(p_logits - p_max).double()
+    total_w = float(w_p64.sum().item())
+    if total_w <= 0.0:
+        return torch.full_like(p_logits, 1.0 / max(1, p_logits.numel()), dtype=torch.float32)
+    if 0.0 < float(top_p) < 1.0:
+        _, sorted_idx = torch.sort(p_logits, descending=True, stable=True)
+        sorted_w = w_p64[sorted_idx]
+        csum = torch.cumsum(sorted_w, dim=-1)
+        keep = (csum - sorted_w) < (float(top_p) * total_w)
+        keep[0] = True
+        masked_w = torch.zeros_like(w_p64)
+        masked_w[sorted_idx[keep]] = w_p64[sorted_idx[keep]]
+        return (masked_w / max(float(masked_w.sum().item()), 1e-30)).float()
+    return (w_p64 / max(total_w, 1e-30)).float()
+
+
 def _materialized_stochastic_verify(
     target_logits: torch.Tensor,
-    draft_logits: torch.Tensor,
+    draft_logits: Optional[torch.Tensor],
     draft_tok_ids: torch.Tensor,
     *,
+    q_is_sparse_miss: Optional[torch.Tensor] = None,
+    is_deterministic: bool = False,
     temperature: float,
     top_p: float,
-    generator: Optional[torch.Generator],
+    seed: Optional[int] = None,
+    generator: Optional[torch.Generator] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Standard materialized-probability speculative verification (baseline for differentiating #404)."""
-    bsz, k_steps, vocab = draft_logits.shape
+    """Exact stochastic speculative verification sharing #404 target-filtering & residual semantics.
+
+    - Applies ``top_p`` ONLY to target ``p`` (never re-filtering proposal ``q``), matching #404.
+    - Propagates ``q_is_sparse_miss`` (sparse misses are strictly rejected).
+    - Rejects whenever target probability ``p(d) <= 0.0``.
+    - For deterministic proposals (``is_deterministic=True`` or ``draft_logits is None``),
+      models ``q`` as an exact point mass ``delta_d`` so emitted tokens preserve the exact
+      target distribution ``p(x)`` at any positive temperature.
+    """
+    bsz, k_steps = draft_tok_ids.shape
+    vocab = int(target_logits.shape[-1])
     device = target_logits.device
-    t_probs = torch.softmax(target_logits[:, :k_steps, :].float() / float(temperature), dim=-1)
-    q_probs = torch.softmax(draft_logits.float() / float(temperature), dim=-1)
-    if 0.0 < top_p < 1.0:
-        def _apply_top_p(p: torch.Tensor) -> torch.Tensor:
-            sp, si = torch.sort(p, dim=-1, descending=True)
-            cdf = torch.cumsum(sp, dim=-1)
-            keep = (cdf - sp) < float(top_p)
-            keep[..., 0] = True
-            out = torch.zeros_like(p)
-            out.scatter_(-1, si, torch.where(keep, sp, torch.zeros_like(sp)))
-            return out / out.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-        t_probs = _apply_top_p(t_probs)
-        q_probs = _apply_top_p(q_probs)
+    inv_temp = 1.0 / float(temperature)
+    tl = target_logits[:, :k_steps, :].to(torch.bfloat16).float() * inv_temp
+    use_point_mass = bool(is_deterministic) or (draft_logits is None)
+    dl = None if use_point_mass else (draft_logits.to(torch.bfloat16).float() * inv_temp)
+
+    use_philox = seed is not None
+    seed_lo = (int(seed) & 0xFFFFFFFF) if use_philox else 0
+    seed_hi = ((int(seed) >> 32) & 0xFFFFFFFF) if use_philox else 0
 
     acc_count = torch.zeros((bsz,), device=device, dtype=torch.int32)
     resampled = torch.full((bsz,), -1, device=device, dtype=torch.long)
-    u = torch.rand((bsz, k_steps), device=device, generator=generator, dtype=torch.float32)
+    u_acc = None if use_philox else torch.rand((bsz, k_steps), device=device, generator=generator, dtype=torch.float32)
 
     for b in range(bsz):
         accepted = 0
         for k in range(k_steps):
+            p_vec = _filter_target_top_p(tl[b, k], top_p)
             tid = int(draft_tok_ids[b, k].item())
-            pt = float(t_probs[b, k, tid].item())
-            pq = float(q_probs[b, k, tid].item())
-            ratio = 1.0 if pq <= 0.0 else min(1.0, pt / pq)
-            if float(u[b, k].item()) < ratio:
+            miss = q_is_sparse_miss is not None and bool(q_is_sparse_miss[b, k].item())
+
+            if use_point_mass:
+                q_vec = None
+                qv = 1.0
+            else:
+                assert dl is not None
+                q_vec = torch.softmax(dl[b, k], dim=-1)
+                qv = float(q_vec[tid].item()) if 0 <= tid < vocab else 0.0
+
+            pv = float(p_vec[tid].item()) if (not miss and 0 <= tid < vocab) else 0.0
+            acc = False
+            if not miss and 0 <= tid < vocab and pv > 0.0:
+                if qv <= 0.0:
+                    acc = True
+                else:
+                    ratio = min(1.0, pv / qv)
+                    u_val = (
+                        _philox4x32_10_u0(b, k, 0, 0, seed_lo, seed_hi)
+                        if use_philox
+                        else float(u_acc[b, k].item())  # type: ignore[index]
+                    )
+                    acc = u_val < ratio
+
+            if acc:
                 accepted += 1
             else:
-                residual = (t_probs[b, k] - q_probs[b, k]).clamp_min(0.0)
-                rsum = float(residual.sum().item())
-                if rsum > 1e-12:
-                    residual = residual / rsum
-                    resampled[b] = torch.multinomial(residual, num_samples=1, generator=generator).squeeze(-1)
+                if use_point_mass:
+                    residual = p_vec.clone()
+                    if 0 <= tid < vocab:
+                        residual[tid] = 0.0
                 else:
-                    resampled[b] = torch.multinomial(t_probs[b, k], num_samples=1, generator=generator).squeeze(-1)
+                    assert q_vec is not None
+                    residual = (p_vec - q_vec).clamp_min(0.0)
+                rsum = float(residual.sum().item())
+                dist = (residual / rsum) if rsum > 1e-12 else p_vec
+                if use_philox:
+                    u_res = _philox4x32_10_u0(b, k, 1, 0, seed_lo, seed_hi)
+                    cdf = torch.cumsum(dist, dim=-1)
+                    idx = int(torch.searchsorted(cdf, torch.tensor(u_res, device=device, dtype=torch.float32)).item())
+                    if idx >= vocab:
+                        pos_idx = torch.nonzero(dist > 0.0, as_tuple=False).flatten()
+                        idx = int(pos_idx[-1].item()) if pos_idx.numel() > 0 else (vocab - 1)
+                    resampled[b] = min(max(idx, 0), vocab - 1)
+                else:
+                    resampled[b] = torch.multinomial(dist, num_samples=1, generator=generator).squeeze(-1)
                 break
         acc_count[b] = accepted
     return acc_count, resampled
@@ -496,16 +658,16 @@ class SpeculativeVerifyEngine:
         device = target_logits.device
         t0 = time.perf_counter()
 
-        # 1. Exact bit-exact greedy verification (temperature == 0 or mode == "greedy")
-        if self.verify_mode == "greedy" or temperature <= 0.0 or proposal.draft_logits is None:
+        # 1. Exact bit-exact greedy verification ONLY when temperature <= 0 or verify_mode == "greedy".
+        #    At positive temperature, deterministic proposals / missing draft_logits use point-mass
+        #    stochastic verification instead of silently collapsing to greedy!
+        if self.verify_mode == "greedy" or temperature <= 0.0:
             target_argmax = target_logits.argmax(dim=-1)  # [B, K+1]
             matches = target_argmax[:, :k_steps] == draft_ids  # [B, K]
-            # Prefix acceptance length = count of contiguous True from k=0
             cum_ok = torch.cumprod(matches.to(torch.int32), dim=-1)
             acc_count = cum_ok.sum(dim=-1).to(torch.int32)  # [B]
             next_tokens = torch.empty((bsz, k_steps + 1), device=device, dtype=torch.long)
             next_tokens[:, :k_steps] = draft_ids
-            # At position acc_count[b], target_argmax[b, acc_count[b]] is either the corrected token or the bonus token!
             row_idx = torch.arange(bsz, device=device, dtype=torch.long)
             correction_or_bonus = target_argmax[row_idx, acc_count.to(torch.long)]
             for b in range(bsz):
@@ -519,46 +681,72 @@ class SpeculativeVerifyEngine:
                 workspace_avoided_mib=0.0,
             )
 
-        # 2. Zero-materialization stochastic verification (#404 comfy_kitchen.zero_mat_spec_verify)
-        workspace_mib = round((bsz * k_steps * vocab * 4 * 2) / (1024.0 * 1024.0), 3)
-        use_zero_mat = self.verify_mode == "zero_mat" and _ck is not None and hasattr(_ck, "zero_mat_spec_verify")
-        if use_zero_mat:
-            try:
-                sv = _ck.zero_mat_spec_verify(
-                    target_logits[:, :k_steps, :].contiguous(),
-                    proposal.draft_logits.contiguous(),
-                    draft_ids.contiguous(),
-                    q_is_sparse_miss=proposal.q_is_sparse_miss,
-                    temperature=float(temperature),
-                    top_p=float(top_p),
-                    seed=seed,
-                )
-                acc_count = sv["acc_count"].to(device=device, dtype=torch.int32)
-                resampled = sv["resampled_tok"].to(device=device, dtype=torch.long)
-                backend = "zero_mat_sm120" if device.type == "cuda" else "zero_mat_cpu"
-            except Exception:
-                # Graceful fallback on pre-sm_120 CUDA GPUs where #404 is capability-gated
+        # 2. Deterministic proposal at positive temperature -> exact point-mass stochastic verify
+        is_det_proposal = bool(proposal.is_deterministic) or (proposal.draft_logits is None)
+        if is_det_proposal:
+            acc_count, resampled = _materialized_stochastic_verify(
+                target_logits,
+                None,
+                draft_ids,
+                q_is_sparse_miss=proposal.q_is_sparse_miss,
+                is_deterministic=True,
+                temperature=temperature,
+                top_p=top_p,
+                seed=seed,
+                generator=generator,
+            )
+            backend = "point_mass_stochastic"
+            workspace_mib = 0.0
+        else:
+            # 3. Zero-materialization stochastic verification (#404 comfy_kitchen.zero_mat_spec_verify)
+            assert proposal.draft_logits is not None
+            workspace_mib = round((bsz * k_steps * vocab * 4 * 2) / (1024.0 * 1024.0), 3)
+            use_zero_mat = self.verify_mode == "zero_mat" and _ck is not None and hasattr(_ck, "zero_mat_spec_verify")
+            if use_zero_mat:
+                try:
+                    sv = _ck.zero_mat_spec_verify(
+                        target_logits[:, :k_steps, :].contiguous(),
+                        proposal.draft_logits.contiguous(),
+                        draft_ids.contiguous(),
+                        q_is_sparse_miss=proposal.q_is_sparse_miss,
+                        temperature=float(temperature),
+                        top_p=float(top_p),
+                        seed=0 if seed is None else int(seed),
+                    )
+                    acc_count = sv["acc_count"].to(device=device, dtype=torch.int32)
+                    resampled = sv["resampled_tok"].to(device=device, dtype=torch.long)
+                    backend = "zero_mat_sm120" if device.type == "cuda" else "zero_mat_cpu"
+                except Exception as exc:
+                    if not _is_capability_fallback_error(exc):
+                        raise
+                    # Graceful capability-only fallback on pre-sm_120 CUDA GPUs where #404 is gated
+                    acc_count, resampled = _materialized_stochastic_verify(
+                        target_logits,
+                        proposal.draft_logits,
+                        draft_ids,
+                        q_is_sparse_miss=proposal.q_is_sparse_miss,
+                        is_deterministic=False,
+                        temperature=temperature,
+                        top_p=top_p,
+                        seed=0 if seed is None else int(seed),
+                        generator=generator,
+                    )
+                    backend = "materialized_torch"
+                    workspace_mib = 0.0
+            else:
                 acc_count, resampled = _materialized_stochastic_verify(
                     target_logits,
                     proposal.draft_logits,
                     draft_ids,
+                    q_is_sparse_miss=proposal.q_is_sparse_miss,
+                    is_deterministic=False,
                     temperature=temperature,
                     top_p=top_p,
+                    seed=seed,
                     generator=generator,
                 )
                 backend = "materialized_torch"
                 workspace_mib = 0.0
-        else:
-            acc_count, resampled = _materialized_stochastic_verify(
-                target_logits,
-                proposal.draft_logits,
-                draft_ids,
-                temperature=temperature,
-                top_p=top_p,
-                generator=generator,
-            )
-            backend = "materialized_torch"
-            workspace_mib = 0.0
 
         # Assemble committed tokens [B, K+1]; when all K accepted (resampled == -1), sample bonus token from position K
         next_tokens = torch.empty((bsz, k_steps + 1), device=device, dtype=torch.long)
@@ -698,15 +886,28 @@ class SpeculativeDraftRunner:
                 break
 
             t_step0 = time.perf_counter()
-            if k_steps == 0:
-                # Baseline K=1 (no draft model)
-                t_fwd0 = time.perf_counter()
-                logits, hid = target_forward_fn(cur_tok, pos)
-                if dev.type == "cuda":
-                    torch.cuda.synchronize(dev)
-                target_ms = (time.perf_counter() - t_fwd0) * 1000.0
-                next_t = _sample_from_probs(logits[:, -1, :], temperature=temperature, top_p=top_p, generator=gen)
-                tok_id = int(next_t[0].item())
+            rem = int(max_new_tokens) - len(emitted)
+            if k_steps == 0 or rem == 1:
+                # Baseline K=1 (no draft model, or final single remaining token so we never overcommit)
+                self.checkpointer.checkpoint()
+                try:
+                    t_fwd0 = time.perf_counter()
+                    logits, hid = target_forward_fn(cur_tok, pos)
+                    if dev.type == "cuda":
+                        torch.cuda.synchronize(dev)
+                    target_ms = (time.perf_counter() - t_fwd0) * 1000.0
+                    next_t = _sample_from_probs(logits[:, -1, :], temperature=temperature, top_p=top_p, generator=gen)
+                    tok_id = int(next_t[0].item())
+                    self.checkpointer.commit_or_rollback(accepted_draft_count=0, total_draft_k=0)
+                    if k_steps > 0 and self.draft_adapter is not None:
+                        self.draft_adapter.on_accept(next_t.unsqueeze(1), 1)
+                except comfy.model_management.InterruptProcessingException:
+                    self.checkpointer.restore_all()
+                    interrupted = True
+                    break
+                except BaseException:
+                    self.checkpointer.restore_all()
+                    raise
                 emitted.append(tok_id)
                 cur_tok = next_t.unsqueeze(1)
                 cur_hidden = hid[:, -1:, :] if hid is not None else None
@@ -731,59 +932,85 @@ class SpeculativeDraftRunner:
                     break
                 continue
 
-            # Speculative step: 1) Checkpoint state, 2) Propose K tokens, 3) Target verify K+1, 4) Verify, 5) Commit/Rollback
+            # Transactional speculative step:
+            # 1) Checkpoint state, 2) Propose K tokens, 3) Target verify K+1,
+            # 4) Verify, 5) Compute final emitted prefix (limit + EOS) BEFORE commit,
+            # 6) Commit/rollback exact prefix; restore clean pre-step state on ANY abort/interrupt!
             self.checkpointer.checkpoint()
-            rem = int(max_new_tokens) - len(emitted)
-            eff_k = min(k_steps, max(1, rem - 1)) if rem > 1 else 1
-            proposal = self.draft_adapter.propose(cur_tok, cur_hidden, k_steps=eff_k, past_tokens=emitted)
-            if dev.type == "cuda":
-                torch.cuda.synchronize(dev)
+            eff_k = min(k_steps, rem - 1)
+            try:
+                proposal = self.draft_adapter.propose(cur_tok, cur_hidden, k_steps=eff_k, past_tokens=emitted)
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                self._interrupt_checker()
 
-            verify_input = torch.cat([cur_tok, proposal.draft_tok_ids], dim=1)  # [B, eff_k + 1]
-            t_fwd0 = time.perf_counter()
-            target_logits, target_hidden = target_forward_fn(verify_input, pos)
-            if dev.type == "cuda":
-                torch.cuda.synchronize(dev)
-            target_ms = (time.perf_counter() - t_fwd0) * 1000.0
+                verify_input = torch.cat([cur_tok, proposal.draft_tok_ids], dim=1)  # [B, eff_k + 1]
+                t_fwd0 = time.perf_counter()
+                target_logits, target_hidden = target_forward_fn(verify_input, pos)
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                target_ms = (time.perf_counter() - t_fwd0) * 1000.0
+                self._interrupt_checker()
 
-            step_seed = (int(seed) + step_idx * 1000003) if seed is not None else None
-            vres = self.verifier.verify(
-                target_logits,
-                proposal,
-                temperature=temperature,
-                top_p=top_p,
-                seed=step_seed,
-                generator=gen,
+                step_seed = (int(seed) + step_idx * 1000003) if seed is not None else None
+                vres = self.verifier.verify(
+                    target_logits,
+                    proposal,
+                    temperature=temperature,
+                    top_p=top_p,
+                    seed=step_seed,
+                    generator=gen,
+                )
+                acc = int(vres.accepted_count[0].item())
+                n_emit = acc + 1
+
+                # Compute final emitted prefix (honoring max_new_tokens and stop_tokens) BEFORE commit!
+                hit_stop = False
+                step_emitted: list[int] = []
+                for j in range(n_emit):
+                    if len(emitted) + len(step_emitted) >= int(max_new_tokens):
+                        break
+                    tok_id = int(vres.next_tokens[0, j].item())
+                    step_emitted.append(tok_id)
+                    if tok_id in stop_set:
+                        hit_stop = True
+                        break
+
+                actual_emitted = len(step_emitted)
+                committed_draft_count = actual_emitted - 1
+
+                t_rb0 = time.perf_counter()
+                self.checkpointer.commit_or_rollback(
+                    accepted_draft_count=committed_draft_count,
+                    total_draft_k=eff_k,
+                )
+                self.draft_adapter.on_accept(
+                    vres.next_tokens[:, :actual_emitted],
+                    actual_emitted,
+                )
+                rollback_ms = (time.perf_counter() - t_rb0) * 1000.0
+            except comfy.model_management.InterruptProcessingException:
+                self.checkpointer.restore_all()
+                interrupted = True
+                break
+            except BaseException:
+                self.checkpointer.restore_all()
+                raise
+
+            emitted.extend(step_emitted)
+            cur_tok = vres.next_tokens[:, actual_emitted - 1 : actual_emitted].contiguous()
+            cur_hidden = (
+                target_hidden[:, actual_emitted - 1 : actual_emitted, :].contiguous()
+                if target_hidden is not None
+                else None
             )
-            acc = int(vres.accepted_count[0].item())
-            n_emit = acc + 1
-
-            t_rb0 = time.perf_counter()
-            self.checkpointer.commit_or_rollback(accepted_draft_count=acc, total_draft_k=eff_k)
-            self.draft_adapter.on_accept(vres.next_tokens[:, :n_emit], n_emit)
-            rollback_ms = (time.perf_counter() - t_rb0) * 1000.0
-
-            hit_stop = False
-            actual_emitted = 0
-            for j in range(n_emit):
-                if len(emitted) >= int(max_new_tokens):
-                    break
-                tok_id = int(vres.next_tokens[0, j].item())
-                emitted.append(tok_id)
-                actual_emitted += 1
-                if tok_id in stop_set:
-                    hit_stop = True
-                    break
-
-            cur_tok = vres.next_tokens[:, n_emit - 1 : n_emit].contiguous()
-            cur_hidden = target_hidden[:, n_emit - 1 : n_emit, :].contiguous() if target_hidden is not None else None
-            pos += n_emit
+            pos += actual_emitted
 
             self.step_history.append(
                 SpecStepBreakdown(
                     step_idx=step_idx,
                     draft_k=eff_k,
-                    accepted_draft=acc,
+                    accepted_draft=max(0, committed_draft_count),
                     emitted_tokens=actual_emitted,
                     draft_ms=proposal.draft_ms,
                     target_fwd_ms=target_ms,
