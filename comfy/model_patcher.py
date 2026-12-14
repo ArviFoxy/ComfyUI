@@ -1021,6 +1021,8 @@ class ModelPatcher:
             loading.sort(reverse=True)
             for i, x in enumerate(loading):
                 module_offload_mem, module_mem, n, m, params = x
+                if getattr(m, "_comfy_host_only", False):
+                    continue
 
                 lowvram_weight = False
 
@@ -2002,6 +2004,12 @@ class ModelPatcherDynamic(ModelPatcher):
 
             for x in loading:
                 *_, module_mem, n, m, params, end_of_block = x
+                if getattr(m, "_comfy_host_only", False):
+                    if end_of_block is not None:
+                        unit = end_of_block
+                        (unit[0] if isinstance(unit, (list, tuple)) else unit)._v_block = v_block
+                        v_block = None
+                    continue
 
                 def set_dirty(item, dirty):
                     if dirty or not hasattr(item, "_v_signature"):

@@ -1721,6 +1721,7 @@ class CLIPType(Enum):
     MOSS_IMAGE = 38
     FIBO2 = 39
     PAN2 = 40
+    QWEN4 = 41
 
 
 

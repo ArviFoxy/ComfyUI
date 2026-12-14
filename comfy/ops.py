@@ -1616,6 +1616,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                             else True
                         )
                         self.weight = torch.nn.Parameter(qw, requires_grad=False)
+                        self.register_buffer("_dp4a_w_amax", w_sc, persistent=False)
                         self.quant_format = "w8a8_g32"
                         self.layout_type = None
                         super()._load_from_state_dict(state_dict, prefix, *args)
@@ -1689,11 +1690,21 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     adapter is not None
                     and not input.requires_grad
                     and not isinstance(input, QuantizedTensor)
-                    and not getattr(self, "comfy_force_cast_weights", False)
                     and len(self.weight_function) == 0
                     and len(self.bias_function) == 0
                 ):
-                    return adapter.forward(input)
+                    w_amax = getattr(self, "_dp4a_w_amax", None)
+                    if self.comfy_cast_weights and self.weight is not None:
+                        with CastBiasWeightContext(
+                            self,
+                            input=None,
+                            dtype=self.weight.dtype,
+                            device=input.device,
+                            bias_dtype=input.dtype,
+                            offloadable=True,
+                        ) as (qw, bias):
+                            return adapter.forward(input, qweight=qw, w_amax_f16=w_amax, bias=bias)
+                    return adapter.forward(input, qweight=self.weight, w_amax_f16=w_amax, bias=self.bias)
 
                 input_shape = input.shape
                 reshaped_nd = False
@@ -1824,7 +1835,20 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return None
 
             def _apply(self, fn, recurse=True):
-                return _quantized_apply(self, fn, recurse)
+                res = _quantized_apply(self, fn, recurse)
+                if self.dyn_bank is not None:
+                    self.dyn_bank.sync_from_module(self)
+                return res
+
+            def _register_dyn_bank_buffers(self, bank: "Dyn2TierExpertBank") -> None:
+                self.register_buffer("_dyn_tier_mask", bank.tier_mask, persistent=False)
+                self.register_buffer("_dyn_w4_expert_ids", bank.w4_expert_ids, persistent=False)
+                self.register_buffer("_dyn_st16_expert_ids", bank.st16_expert_ids, persistent=False)
+                self.register_buffer("_dyn_w4_block_scale", bank.w4_block_scale, persistent=False)
+                self.register_buffer("_dyn_w4_global_scale", bank.w4_global_scale, persistent=False)
+                # Avoid duplicating the primary Parameter (self.weight) as a buffer when w4_qdata is None.
+                st16_buf = bank.st16_tiles if bank.w4_qdata is not None else None
+                self.register_buffer("_dyn_st16_tiles", st16_buf, persistent=False)
 
             def _load_from_state_dict(self, state_dict, prefix, *args):
                 # 1. Versioned Dyn 2-tier bank detection (dyn_2tier_w4_st16_v1):
@@ -1896,6 +1920,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 # Populate self.weight with a real tensor Parameter so no caller observes weight=None.
                 primary = bank.w4_qdata if bank.w4_qdata is not None else bank.st16_tiles
                 self.weight = torch.nn.Parameter(primary, requires_grad=False)
+                self._register_dyn_bank_buffers(bank)
                 # Strip peer metadata keys from state_dict once both projections have consumed them.
                 peer_name = "down_proj." if prefix.endswith("gate_up_proj.") else "gate_up_proj."
                 peer_has_dyn = any(
@@ -1927,6 +1952,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 )
                 self.dyn_bank = bank
                 self.nvfp4_layout_id = NVFP4_LAYOUT_DYN_LOWFIRST_LINEAR
+                self._register_dyn_bank_buffers(bank)
                 return bank
 
             def expert_weight(self, i: int):
@@ -2456,6 +2482,26 @@ class Dyn2TierExpertBank:
     def num_st16_experts(self) -> int:
         return len(self._st16_id_to_local)
 
+    def sync_from_module(self, module: torch.nn.Module) -> None:
+        """Keep bank tensor references synchronized with module parameters/buffers after ``_apply``."""
+        w = getattr(module, "weight", None)
+        if w is not None:
+            if self.w4_qdata is not None:
+                self.w4_qdata = w.data if isinstance(w, torch.nn.Parameter) else w
+            elif self.st16_tiles is not None:
+                self.st16_tiles = w.data if isinstance(w, torch.nn.Parameter) else w
+        for attr, buf_name in (
+            ("tier_mask", "_dyn_tier_mask"),
+            ("w4_expert_ids", "_dyn_w4_expert_ids"),
+            ("st16_expert_ids", "_dyn_st16_expert_ids"),
+            ("w4_block_scale", "_dyn_w4_block_scale"),
+            ("w4_global_scale", "_dyn_w4_global_scale"),
+            ("st16_tiles", "_dyn_st16_tiles"),
+        ):
+            buf = getattr(module, buf_name, None)
+            if buf is not None:
+                setattr(self, attr, buf)
+
     def to(self, device: torch.device | str) -> "Dyn2TierExpertBank":
         dev = torch.device(device)
         return Dyn2TierExpertBank(
@@ -2801,23 +2847,29 @@ class Dp4aInt8LinearAdapter:
         use_dp4a_kernel: bool = True,
         allow_imma_prefill: bool = True,
         counters: object | None = None,
+        qweight: torch.Tensor | None = None,
+        w_amax_f16: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x_in = apply_convrot_activation(x, self.convrot_groupsize) if self.convrot else x
         orig_shape = x_in.shape
         x_2d = x_in.reshape(-1, orig_shape[-1]).contiguous()
         m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
-        n = int(self.qweight.shape[0])
-        qw = self.qweight if self.qweight.device == x_2d.device else self.qweight.to(device=x_2d.device)
+        src_qw = self.qweight if qweight is None else qweight
+        n = int(src_qw.shape[0])
+        qw = src_qw if src_qw.device == x_2d.device else src_qw.to(device=x_2d.device)
+        src_bias = self.bias if bias is None else bias
         bias_f32 = (
-            self.bias.to(device=x_2d.device, dtype=torch.float32).contiguous()
-            if self.bias is not None
+            src_bias.to(device=x_2d.device, dtype=torch.float32).contiguous()
+            if src_bias is not None
             else None
         )
         eff_counters = counters if counters is not None else self._exec_counters
 
         if self.is_group32:
-            assert self.w_amax_f16 is not None
-            w_amax = self.w_amax_f16 if self.w_amax_f16.device == x_2d.device else self.w_amax_f16.to(device=x_2d.device)
+            src_amax = self.w_amax_f16 if w_amax_f16 is None else w_amax_f16
+            assert src_amax is not None
+            w_amax = src_amax if src_amax.device == x_2d.device else src_amax.to(device=x_2d.device)
             if use_dp4a_kernel and x_2d.dtype in (torch.float16, torch.bfloat16, torch.float32):
                 g32_op = _resolve_ck_nvrtc_op("w8a8_g32_dp4a_dense", x_2d.device)
                 if g32_op is not None:

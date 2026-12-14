@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import json
 import logging
@@ -1287,58 +1288,73 @@ class Qwen4SparseMoe(nn.Module):
                 gu_out_dim = gu_dyn.out_features
                 mid_dim = gu_out_dim // 2
 
-                def _bank_tensors(bank, n_out: int, k_in: int):
+                def _resolve_bank_tensors(proj, bank, n_out: int, k_in: int, primary_weight: Optional[torch.Tensor]):
+                    raw_w4_q = primary_weight if (bank.w4_qdata is not None and primary_weight is not None) else bank.w4_qdata
+                    raw_w4_bs = getattr(proj, "_dyn_w4_block_scale", None)
+                    if raw_w4_bs is None:
+                        raw_w4_bs = bank.w4_block_scale
+                    raw_w4_gs = getattr(proj, "_dyn_w4_global_scale", None)
+                    if raw_w4_gs is None:
+                        raw_w4_gs = bank.w4_global_scale
+                    raw_st16 = getattr(proj, "_dyn_st16_tiles", None)
+                    if raw_st16 is None:
+                        raw_st16 = primary_weight if (bank.w4_qdata is None and primary_weight is not None) else bank.st16_tiles
                     w4_q = (
-                        bank.w4_qdata.to(device=dev)
-                        if bank.w4_qdata is not None
-                        else torch.empty((0, n_out, k_in // 2), dtype=torch.uint8, device=dev)
-                    )
+                        raw_w4_q if raw_w4_q.device == dev else raw_w4_q.to(device=dev)
+                    ) if raw_w4_q is not None else torch.empty((0, n_out, k_in // 2), dtype=torch.uint8, device=dev)
                     w4_bs = (
-                        bank.w4_block_scale.to(device=dev)
-                        if bank.w4_block_scale is not None
-                        else torch.empty((0, n_out, k_in // 16), dtype=torch.float8_e4m3fn, device=dev)
-                    )
+                        raw_w4_bs if raw_w4_bs.device == dev else raw_w4_bs.to(device=dev)
+                    ) if raw_w4_bs is not None else torch.empty((0, n_out, k_in // 16), dtype=torch.float8_e4m3fn, device=dev)
                     w4_gs = (
-                        bank.w4_global_scale.to(device=dev)
-                        if bank.w4_global_scale is not None
-                        else torch.empty((0,), dtype=torch.float32, device=dev)
-                    )
+                        raw_w4_gs if raw_w4_gs.device == dev else raw_w4_gs.to(device=dev)
+                    ) if raw_w4_gs is not None else torch.empty((0,), dtype=torch.float32, device=dev)
                     st16 = (
-                        bank.st16_tiles.to(device=dev)
-                        if bank.st16_tiles is not None
-                        else torch.empty((0, n_out // 16, max(1, k_in // 256), 328), dtype=torch.int32, device=dev)
-                    )
+                        raw_st16 if raw_st16.device == dev else raw_st16.to(device=dev)
+                    ) if raw_st16 is not None else torch.empty((0, n_out // 16, max(1, k_in // 256), 328), dtype=torch.int32, device=dev)
                     return w4_q, w4_bs, w4_gs, st16
 
-                gu_w4_q, gu_w4_bs, gu_w4_gs, gu_st16 = _bank_tensors(gu_dyn, gu_out_dim, hidden)
-                dn_w4_q, dn_w4_bs, dn_w4_gs, dn_st16 = _bank_tensors(dn_dyn, hidden, mid_dim)
+                def _cast_primary(proj):
+                    if getattr(proj, "comfy_cast_weights", False) and proj.weight is not None:
+                        return comfy.ops.CastBiasWeightContext(
+                            proj,
+                            input=None,
+                            dtype=proj.weight.dtype,
+                            device=dev,
+                            offloadable=True,
+                        )
+                    return contextlib.nullcontext((proj.weight, None))
+
                 out_dt = torch.bfloat16 if flat.dtype == torch.bfloat16 else torch.float32
                 x_gathered = flat.index_select(0, gather_tok_idx.long()).contiguous()
-                gu_out = grouped_op(
-                    x_gathered,
-                    expert_offsets,
-                    gu_w4_q,
-                    gu_w4_bs,
-                    gu_w4_gs,
-                    gu_st16,
-                    cap_w4,
-                    expert_ids=expert_ids,
-                    out_dtype=out_dt,
-                )
+                with _cast_primary(gu_proj) as (gu_primary, _):
+                    gu_w4_q, gu_w4_bs, gu_w4_gs, gu_st16 = _resolve_bank_tensors(gu_proj, gu_dyn, gu_out_dim, hidden, gu_primary)
+                    gu_out = grouped_op(
+                        x_gathered,
+                        expert_offsets,
+                        gu_w4_q,
+                        gu_w4_bs,
+                        gu_w4_gs,
+                        gu_st16,
+                        cap_w4,
+                        expert_ids=expert_ids,
+                        out_dtype=out_dt,
+                    )
                 mid_i8, mid_sc = swiglu_op(gu_out, expert_offsets, k_w4=cap_w4)
-                dn_out = grouped_op(
-                    x_gathered,
-                    expert_offsets,
-                    dn_w4_q,
-                    dn_w4_bs,
-                    dn_w4_gs,
-                    dn_st16,
-                    cap_w4,
-                    expert_ids=expert_ids,
-                    x_i8x4=mid_i8,
-                    x_sc=mid_sc,
-                    out_dtype=out_dt,
-                )
+                with _cast_primary(dn_proj) as (dn_primary, _):
+                    dn_w4_q, dn_w4_bs, dn_w4_gs, dn_st16 = _resolve_bank_tensors(dn_proj, dn_dyn, hidden, mid_dim, dn_primary)
+                    dn_out = grouped_op(
+                        x_gathered,
+                        expert_offsets,
+                        dn_w4_q,
+                        dn_w4_bs,
+                        dn_w4_gs,
+                        dn_st16,
+                        cap_w4,
+                        expert_ids=expert_ids,
+                        x_i8x4=mid_i8,
+                        x_sc=mid_sc,
+                        out_dtype=out_dt,
+                    )
                 out_per_slot = dn_out.index_select(0, flat_row_idx).view(m, 8, hidden)
                 return (out_per_slot.float() * topk_weights.unsqueeze(-1)).sum(dim=1).to(flat.dtype)
 
@@ -1463,10 +1479,13 @@ class ShardedHostEmbedding(nn.Module):
         if self.single_table:
             total = shard_sizes[0] if shard_sizes else 1
             self.weight_table = ops.Embedding(total, head_dim, device=device, dtype=dtype)
+            self.weight_table._comfy_host_only = True
         else:
             shard_dtype = torch.float8_e4m3fn if fp8 else dtype
             for s, rows in enumerate(self.shard_sizes):
-                setattr(self, f"shard_{s}", ops.Embedding(rows, head_dim, device=device, dtype=shard_dtype))
+                emb = ops.Embedding(rows, head_dim, device=device, dtype=shard_dtype)
+                emb._comfy_host_only = True
+                setattr(self, f"shard_{s}", emb)
             if fp8:
                 self.weight_scale = nn.Parameter(torch.ones(1, device=device, dtype=torch.float32), requires_grad=False)
             else:
@@ -2166,6 +2185,16 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                 with comfy.ops.CastBiasWeightContext(emb, hidden, offloadable=True) as (weight, _bias):
                     logits = F.linear(hidden, weight, None)
         return logits, past_key_values
+
+    def logits(self, x):
+        inp = x[:, -1:]
+        if hasattr(self.model, "lm_head"):
+            out = self.model.lm_head(inp)
+            counters = getattr(self.model, "execution_counters", None)
+            if counters is not None:
+                counters.dense_lm_head_calls += 1
+            return out
+        return super().logits(x)
 
     def generate(
         self,
