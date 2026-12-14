@@ -1187,14 +1187,29 @@ class AimdoBatchFileReader:
         sizes: list[int] = []
         dptrs: list[int] = []
         total_bytes = 0
+        u64_max = (1 << 64) - 1
         for idx, (off, sz, dptr) in enumerate(items):
+            if isinstance(off, bool) or isinstance(sz, bool) or isinstance(dptr, bool):
+                raise ValueError(f"Boolean not allowed in transfer item at index {idx}: ({off!r}, {sz!r}, {dptr!r})")
             off_i = int(off)
             sz_i = int(sz)
             dptr_i = int(dptr)
-            if off_i < 0 or sz_i < 0:
-                raise ValueError(f"Negative offset/size at index {idx}: ({off_i}, {sz_i})")
-            if sz_i > 0 and dptr_i <= 0:
+            if off_i < 0 or sz_i < 0 or dptr_i < 0:
+                raise ValueError(f"Negative offset/size/device_ptr at index {idx}: ({off_i}, {sz_i}, {dptr_i})")
+            if off_i > u64_max or sz_i > u64_max or dptr_i > u64_max:
+                raise ValueError(
+                    f"uint64 overflow in transfer item at index {idx}: offset={off_i}, size={sz_i}, device_ptr={dptr_i}"
+                )
+            if (off_i + sz_i) > u64_max:
+                raise ValueError(
+                    f"offset + size overflows uint64 at index {idx}: {off_i} + {sz_i}"
+                )
+            if sz_i > 0 and dptr_i == 0:
                 raise ValueError(f"Null/invalid device_ptr at index {idx} for non-zero size {sz_i}")
+            if sz_i > 0 and (dptr_i + sz_i) > u64_max:
+                raise ValueError(
+                    f"device_ptr + size overflows uint64 at index {idx}: {dptr_i} + {sz_i}"
+                )
             if sz_i == 0:
                 continue
             offsets.append(off_i)

@@ -749,16 +749,37 @@ class HybridPrefixCache:
         gdn_lg = eng.gdn_lg_banks[:, prev_bank, :n_acc] if hasattr(eng, "gdn_lg_banks") else None
         acc_path = eng.d_acc_path[:n_acc] if hasattr(eng, "d_acc_path") else None
 
-        def _slice_seq_tensor(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        def _slice_axis(t: Optional[torch.Tensor], axis: int, length: int) -> Optional[torch.Tensor]:
             if t is None:
                 return None
-            if t.ndim >= 3 and t.shape[2] >= prefix_len:
-                return t[:, :, :prefix_len, ...] if t.ndim >= 4 else t[:, :, :prefix_len]
-            if t.ndim == 2 and t.shape[1] >= prefix_len:
-                return t[:, :prefix_len]
-            if t.ndim == 1 and t.shape[0] >= prefix_len:
-                return t[:prefix_len]
+            if length < 0:
+                return t
+            if t.ndim == 0:
+                return t
+            eff_axis = min(axis, t.ndim - 1)
+            if t.shape[eff_axis] >= length:
+                idx = [slice(None)] * t.ndim
+                idx[eff_axis] = slice(0, length)
+                return t[tuple(idx)]
             return t
+
+        def _resolve_state_tensors_dict(obj: Any) -> dict[str, torch.Tensor]:
+            out_map: dict[str, torch.Tensor] = {}
+            fn = getattr(obj, "state_tensors", None)
+            if not callable(fn):
+                return out_map
+            raw_state = fn()
+            if not isinstance(raw_state, dict):
+                return out_map
+            for sk, sv in raw_state.items():
+                if isinstance(sv, torch.Tensor):
+                    out_map[str(sk)] = sv
+                elif isinstance(sv, tuple) and len(sv) == 2:
+                    owner, field_name = sv
+                    t_val = getattr(owner, field_name, None)
+                    if isinstance(t_val, torch.Tensor):
+                        out_map[str(sk)] = t_val
+            return out_map
 
         k_scale_src = getattr(eng, "qsa_k_scale", None)
         if k_scale_src is None:
@@ -777,6 +798,8 @@ class HybridPrefixCache:
         pos_src = getattr(eng, "qsa_positions", None)
         if pos_src is None:
             pos_src = getattr(eng, "positions", None)
+        compress_ratio = int(getattr(eng, "compress_ratio", getattr(eng, "indexer_compress_ratio", 0)) or 0)
+        pool_len = (prefix_len // compress_ratio) if compress_ratio > 1 else None
         ple_tok_hist_raw = getattr(eng, "ple_token_history", None)
         if ple_tok_hist_raw is None:
             ple_tok_hist_raw = getattr(eng, "token_history", None)
@@ -789,16 +812,19 @@ class HybridPrefixCache:
             or getattr(eng, "model_fingerprint", "")
             or getattr(eng, "weight_fingerprint", "")
         )
-        extra_state: dict[str, torch.Tensor] = {}
-        state_tensors_fn = getattr(eng, "state_tensors", None)
-        if callable(state_tensors_fn):
-            raw_state = state_tensors_fn()
-            if isinstance(raw_state, dict):
-                for sk, sv in raw_state.items():
-                    if isinstance(sv, torch.Tensor):
-                        extra_state[str(sk)] = sv
+        extra_state = _resolve_state_tensors_dict(eng)
 
         resolved_ns = self._resolve_engine_namespace(eng, namespace, weight_fingerprint)
+
+        # Axis-aware slicing:
+        #   - qsa_k_scale / qsa_v_scale: [L, H, S, ...] -> axis 2 (ndim >= 3), else axis 1 (2D) / 0 (1D)
+        #   - qsa_indexer_k_raw: [B, S, D] -> axis 1 (3D) or axis 2 (4D [L, B, S, D])
+        #   - qsa_positions: [3, S] or [B, S, ...] -> axis 1 (ndim >= 2)
+        #   - qsa_indexer_k_pooled: [B, P, D] -> axis 1 by complete pool_len (or full if ratio unset)
+        scale_axis = 2 if (k_scale_src is not None and k_scale_src.ndim >= 3) else 1
+        raw_axis = 2 if (idx_raw_src is not None and idx_raw_src.ndim >= 4) else 1
+        pool_axis = 2 if (idx_pooled_src is not None and idx_pooled_src.ndim >= 4) else 1
+        pos_axis = 1
 
         def _capture() -> HybridPrefixSnapshot:
             return self.snapshot(
@@ -819,11 +845,15 @@ class HybridPrefixCache:
                 d_pos=d_pos,
                 d_old_pos=d_old_pos,
                 has_ple_hist=has_ple_hist,
-                qsa_k_scale_prefix=_slice_seq_tensor(k_scale_src),
-                qsa_v_scale_prefix=_slice_seq_tensor(v_scale_src),
-                qsa_indexer_k_raw=_slice_seq_tensor(idx_raw_src),
-                qsa_indexer_k_pooled=idx_pooled_src,
-                qsa_positions=_slice_seq_tensor(pos_src),
+                qsa_k_scale_prefix=_slice_axis(k_scale_src, scale_axis, prefix_len),
+                qsa_v_scale_prefix=_slice_axis(v_scale_src, scale_axis, prefix_len),
+                qsa_indexer_k_raw=_slice_axis(idx_raw_src, raw_axis, prefix_len),
+                qsa_indexer_k_pooled=(
+                    _slice_axis(idx_pooled_src, pool_axis, pool_len)
+                    if pool_len is not None
+                    else idx_pooled_src
+                ),
+                qsa_positions=_slice_axis(pos_src, pos_axis, prefix_len),
                 ple_token_history=ple_tok_hist,
                 kv_layout_id=kv_layout_id,
                 model_fingerprint=model_fp or resolved_ns,
@@ -907,23 +937,43 @@ class HybridPrefixCache:
                 f"Model fingerprint mismatch: engine {eng_fp!r} != snapshot {snap.model_fingerprint!r}"
             )
 
-        def _slice_dst(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+        def _slice_dst_axis(dst: torch.Tensor, src: torch.Tensor, axis: int) -> torch.Tensor:
             if dst.shape == src.shape:
                 return dst
-            if dst.ndim == src.ndim and dst.ndim >= 3 and dst.shape[2] >= prefix_len and src.shape[2] == prefix_len:
-                return dst[:, :, :prefix_len, ...] if dst.ndim >= 4 else dst[:, :, :prefix_len]
-            if dst.ndim == src.ndim == 2 and dst.shape[1] >= prefix_len and src.shape[1] == prefix_len:
-                return dst[:, :prefix_len]
-            if dst.ndim == src.ndim == 1 and dst.shape[0] >= prefix_len and src.shape[0] == prefix_len:
-                return dst[:prefix_len]
+            if dst.ndim != src.ndim or dst.ndim == 0:
+                return dst
+            eff_axis = min(axis, dst.ndim - 1)
+            src_len = src.shape[eff_axis]
+            if dst.shape[eff_axis] >= src_len:
+                idx = [slice(None)] * dst.ndim
+                idx[eff_axis] = slice(0, src_len)
+                return dst[tuple(idx)]
             return dst
 
-        for attr_names, snap_tensor, label in (
-            (("qsa_k_scale", "qsa_k_scales"), snap.qsa_k_scale_prefix, "qsa_k_scale"),
-            (("qsa_v_scale", "qsa_v_scales"), snap.qsa_v_scale_prefix, "qsa_v_scale"),
-            (("qsa_indexer_k_raw", "indexer_k_raw"), snap.qsa_indexer_k_raw, "qsa_indexer_k_raw"),
-            (("qsa_indexer_k_pooled", "indexer_k_pooled", "k_pool"), snap.qsa_indexer_k_pooled, "qsa_indexer_k_pooled"),
-            (("qsa_positions", "positions"), snap.qsa_positions, "qsa_positions"),
+        def _resolve_eng_state_tensors(obj: Any) -> dict[str, torch.Tensor]:
+            out_map: dict[str, torch.Tensor] = {}
+            fn = getattr(obj, "state_tensors", None)
+            if not callable(fn):
+                return out_map
+            raw_state = fn()
+            if not isinstance(raw_state, dict):
+                return out_map
+            for sk, sv in raw_state.items():
+                if isinstance(sv, torch.Tensor):
+                    out_map[str(sk)] = sv
+                elif isinstance(sv, tuple) and len(sv) == 2:
+                    owner, field_name = sv
+                    t_val = getattr(owner, field_name, None)
+                    if isinstance(t_val, torch.Tensor):
+                        out_map[str(sk)] = t_val
+            return out_map
+
+        for attr_names, snap_tensor, label, field_axis in (
+            (("qsa_k_scale", "qsa_k_scales"), snap.qsa_k_scale_prefix, "qsa_k_scale", 2),
+            (("qsa_v_scale", "qsa_v_scales"), snap.qsa_v_scale_prefix, "qsa_v_scale", 2),
+            (("qsa_indexer_k_raw", "indexer_k_raw"), snap.qsa_indexer_k_raw, "qsa_indexer_k_raw", 1),
+            (("qsa_indexer_k_pooled", "indexer_k_pooled", "k_pool"), snap.qsa_indexer_k_pooled, "qsa_indexer_k_pooled", 1),
+            (("qsa_positions", "positions"), snap.qsa_positions, "qsa_positions", 1),
         ):
             eng_tensor = None
             for an in attr_names:
@@ -933,17 +983,29 @@ class HybridPrefixCache:
             if snap_tensor is not None:
                 if eng_tensor is None:
                     raise ValueError(f"Engine missing required state tensor {label!r} present in snapshot")
-                cls._validate_tensor_match(label, _slice_dst(eng_tensor, snap_tensor), snap_tensor)
+                eff_axis = (
+                    2
+                    if (label in ("qsa_indexer_k_raw", "qsa_indexer_k_pooled") and eng_tensor.ndim >= 4)
+                    else (1 if (label in ("qsa_k_scale", "qsa_v_scale") and eng_tensor.ndim == 2) else field_axis)
+                )
+                cls._validate_tensor_match(label, _slice_dst_axis(eng_tensor, snap_tensor, eff_axis), snap_tensor)
             elif eng_tensor is not None:
                 raise ValueError(f"Snapshot missing required state tensor {label!r} present on engine")
 
-        if snap.extra_state_tensors:
-            state_tensors_fn = getattr(eng, "state_tensors", None)
-            eng_state = state_tensors_fn() if callable(state_tensors_fn) else None
-            if isinstance(eng_state, dict):
-                for sk, sv in snap.extra_state_tensors.items():
-                    if sk in eng_state and isinstance(eng_state[sk], torch.Tensor):
-                        cls._validate_tensor_match(f"state_tensors[{sk}]", eng_state[sk], sv)
+        eng_state = _resolve_eng_state_tensors(eng)
+        snap_extra = snap.extra_state_tensors or {}
+        if snap_extra or eng_state:
+            snap_keys = set(snap_extra.keys())
+            eng_keys = set(eng_state.keys())
+            if snap_keys != eng_keys:
+                missing_in_eng = sorted(snap_keys - eng_keys)
+                missing_in_snap = sorted(eng_keys - snap_keys)
+                raise ValueError(
+                    f"state_tensors key set mismatch: missing_in_engine={missing_in_eng}, "
+                    f"missing_in_snapshot={missing_in_snap}"
+                )
+            for sk, sv in snap_extra.items():
+                cls._validate_tensor_match(f"state_tensors[{sk}]", eng_state[sk], sv)
 
     def restore_to_engine(
         self,
@@ -1002,7 +1064,7 @@ class HybridPrefixCache:
             eng.qsa_k[:, :, :prefix_len, :].copy_(snap_copy.qsa_k_prefix)
             eng.qsa_v[:, :, :prefix_len, :].copy_(snap_copy.qsa_v_prefix)
 
-            def _copy_state(attr_names: tuple[str, ...], src: Optional[torch.Tensor]) -> None:
+            def _copy_state(attr_names: tuple[str, ...], src: Optional[torch.Tensor], field_axis: int) -> None:
                 if src is None:
                     return
                 for an in attr_names:
@@ -1010,28 +1072,34 @@ class HybridPrefixCache:
                     if dst is not None:
                         if dst.shape == src.shape:
                             dst.copy_(src)
-                        elif dst.ndim == src.ndim and dst.ndim >= 3 and src.shape[2] == prefix_len:
-                            (dst[:, :, :prefix_len, ...] if dst.ndim >= 4 else dst[:, :, :prefix_len]).copy_(src)
-                        elif dst.ndim == src.ndim == 2 and src.shape[1] == prefix_len:
-                            dst[:, :prefix_len].copy_(src)
-                        elif dst.ndim == src.ndim == 1 and src.shape[0] == prefix_len:
-                            dst[:prefix_len].copy_(src)
+                        elif dst.ndim == src.ndim and dst.ndim > 0:
+                            eff_axis = min(field_axis, dst.ndim - 1)
+                            src_len = src.shape[eff_axis]
+                            idx = [slice(None)] * dst.ndim
+                            idx[eff_axis] = slice(0, src_len)
+                            dst[tuple(idx)].copy_(src)
                         else:
                             dst.copy_(src)
                         return
 
-            _copy_state(("qsa_k_scale", "qsa_k_scales"), snap_copy.qsa_k_scale_prefix)
-            _copy_state(("qsa_v_scale", "qsa_v_scales"), snap_copy.qsa_v_scale_prefix)
-            _copy_state(("qsa_indexer_k_raw", "indexer_k_raw"), snap_copy.qsa_indexer_k_raw)
-            _copy_state(("qsa_indexer_k_pooled", "indexer_k_pooled", "k_pool"), snap_copy.qsa_indexer_k_pooled)
-            _copy_state(("qsa_positions", "positions"), snap_copy.qsa_positions)
+            _copy_state(("qsa_k_scale", "qsa_k_scales"), snap_copy.qsa_k_scale_prefix, 2 if (snap_copy.qsa_k_scale_prefix is not None and snap_copy.qsa_k_scale_prefix.ndim >= 3) else 1)
+            _copy_state(("qsa_v_scale", "qsa_v_scales"), snap_copy.qsa_v_scale_prefix, 2 if (snap_copy.qsa_v_scale_prefix is not None and snap_copy.qsa_v_scale_prefix.ndim >= 3) else 1)
+            _copy_state(("qsa_indexer_k_raw", "indexer_k_raw"), snap_copy.qsa_indexer_k_raw, 2 if (snap_copy.qsa_indexer_k_raw is not None and snap_copy.qsa_indexer_k_raw.ndim >= 4) else 1)
+            _copy_state(("qsa_indexer_k_pooled", "indexer_k_pooled", "k_pool"), snap_copy.qsa_indexer_k_pooled, 2 if (snap_copy.qsa_indexer_k_pooled is not None and snap_copy.qsa_indexer_k_pooled.ndim >= 4) else 1)
+            _copy_state(("qsa_positions", "positions"), snap_copy.qsa_positions, 1)
             if snap_copy.extra_state_tensors:
                 state_tensors_fn = getattr(eng, "state_tensors", None)
-                eng_state = state_tensors_fn() if callable(state_tensors_fn) else None
-                if isinstance(eng_state, dict):
+                raw_state = state_tensors_fn() if callable(state_tensors_fn) else None
+                if isinstance(raw_state, dict):
                     for sk, sv in snap_copy.extra_state_tensors.items():
-                        if sk in eng_state and isinstance(eng_state[sk], torch.Tensor):
-                            eng_state[sk].copy_(sv)
+                        entry = raw_state.get(sk)
+                        if isinstance(entry, torch.Tensor):
+                            entry.copy_(sv)
+                        elif isinstance(entry, tuple) and len(entry) == 2:
+                            owner, field_name = entry
+                            dst_t = getattr(owner, field_name, None)
+                            if isinstance(dst_t, torch.Tensor):
+                                dst_t.copy_(sv)
             if valid_ple_hist and hasattr(eng, "ple_hist_gpu"):
                 eng.ple_hist_gpu[0] = snap_copy.ple_hist[0]
                 eng.ple_hist_gpu[1] = snap_copy.ple_hist[1]

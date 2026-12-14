@@ -17,6 +17,7 @@ import math
 import mmap
 import os
 import platform
+import copy
 import threading
 import time
 import warnings
@@ -1283,6 +1284,30 @@ class VmmPool:
         with self._lock:
             self._pageout_listeners = [fn for fn in self._pageout_listeners if fn is not listener]
 
+    def _queue_pageout_notification(self, offset_bytes: int, size_bytes: int) -> None:
+        """Queue a pageout range while holding ``self._lock`` for delivery AFTER lock release."""
+        pending = getattr(self, "_pending_pageouts", None)
+        if pending is None:
+            pending = []
+            self._pending_pageouts = pending
+        pending.append((int(offset_bytes), int(size_bytes)))
+
+    def _flush_pageout_listeners(self) -> None:
+        """Deliver queued pageout notifications OUTSIDE ``self._lock`` to prevent lock-order inversions."""
+        with self._lock:
+            pending = getattr(self, "_pending_pageouts", None)
+            if not pending:
+                return
+            events = list(pending)
+            pending.clear()
+            listeners = list(self._pageout_listeners)
+        for offset_bytes, size_bytes in events:
+            for fn in listeners:
+                try:
+                    fn(offset_bytes, size_bytes)
+                except Exception:
+                    logger.debug("VmmPool pageout listener raised", exc_info=True)
+
     def _notify_pageout_listeners(self, offset_bytes: int, size_bytes: int) -> None:
         listeners = list(self._pageout_listeners)
         for fn in listeners:
@@ -1873,7 +1898,8 @@ class VmmPool:
                 if freed > 0:
                     self.unmap_count += 1
                     self._notify_mapped_change()
-            return freed
+        self._flush_pageout_listeners()
+        return freed
 
     def _preflight_reload_contract(self, planned: list[VmmChunkRecord]) -> None:
         for c in planned:
@@ -1938,7 +1964,7 @@ class VmmPool:
             c.handle = 0
             c.mapped = False
             c.content_valid = True
-        self._notify_pageout_listeners(c.offset_bytes, c.size_bytes)
+        self._queue_pageout_notification(c.offset_bytes, c.size_bytes)
 
     # ---- Slab-arena cooperative VRAM lend / reclaim ----
 
@@ -2025,7 +2051,8 @@ class VmmPool:
                 if lent > 0:
                     self.unmap_count += 1
                     self._notify_mapped_change()
-            return lent
+        self._flush_pageout_listeners()
+        return lent
 
     def reclaim_lent(self, *, max_bytes: Optional[int] = None) -> int:
         """Remap lent chunks onto their original VA and restore contents losslessly."""
@@ -2773,75 +2800,81 @@ class SlabModelVBAR:
 
     def fault(self, alloc: int, size: int) -> Optional[Any]:
         """Map missing pages in ``[alloc, alloc + size)``, pin them, and return uint32 serial signature."""
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("Fault failed: VBAR is closed")
-            if self._native_vbar is not None:
-                return self._native_vbar.fault(int(alloc), int(size))
-            assert self.vmm_pool is not None
-            offset = int(alloc) - self.base_addr
-            nbytes = int(size)
-            if offset < 0 or nbytes < 0 or offset + nbytes > self.max_size:
-                raise RuntimeError(f"Fault failed: {VBAR_FAULT_ERROR}")
+        pool_to_flush: Optional[VmmPool] = None
+        try:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("Fault failed: VBAR is closed")
+                if self._native_vbar is not None:
+                    return self._native_vbar.fault(int(alloc), int(size))
+                assert self.vmm_pool is not None
+                pool_to_flush = self.vmm_pool
+                offset = int(alloc) - self.base_addr
+                nbytes = int(size)
+                if offset < 0 or nbytes < 0 or offset + nbytes > self.max_size:
+                    raise RuntimeError(f"Fault failed: {VBAR_FAULT_ERROR}")
 
-            # Hold vmm_pool._lock continuously across needed check, eviction/map_range, and pin
-            # increment so partially_unload / vbars_free cannot evict between map and pin.
-            with self.vmm_pool._lock:
-                chunks = self._chunks_for_range(offset, nbytes)
-                protected = {c.chunk_idx for c in chunks}
-                needed = sum(c.size_bytes for c in chunks if not c.mapped)
-                has_invalid = any(not c.content_valid for c in chunks)
-                if needed > 0 and (self.vmm_pool.mapped_bytes + needed) > self._watermark_limit_bytes:
-                    excess = (self.vmm_pool.mapped_bytes + needed) - self._watermark_limit_bytes
-                    self._evict_unpinned_excluding_locked(protected, excess)
-                    if (self.vmm_pool.mapped_bytes + needed) > self._watermark_limit_bytes:
-                        return None
-
-                if needed > 0 or has_invalid:
-                    pre_mapped = {c.chunk_idx for c in chunks if c.mapped and c.content_valid}
-
-                    def _rollback_partial() -> None:
-                        rolled = 0
-                        for c in chunks:
-                            if c.mapped and c.chunk_idx not in pre_mapped and c.pin_count == 0:
-                                try:
-                                    # save_shadow=True so any chunk whose shadow_cpu was cleared
-                                    # after restoring is re-saved before unmapping on second-chunk OOM!
-                                    self.vmm_pool._evict_chunk(c, save_shadow=True)
-                                    rolled += c.size_bytes
-                                except Exception:
-                                    logger.warning("Fault OOM rollback failed for chunk %d", c.chunk_idx, exc_info=True)
-                        if rolled > 0:
-                            self.vmm_pool._notify_mapped_change()
-
-                    try:
-                        self.vmm_pool.map_range(offset, nbytes)
-                    except (_OOM_EXCEPTION, MemoryError):
-                        _rollback_partial()
-                        # Cooperative self-eviction of unpinned chunks outside target range, then retry once.
-                        evicted = self._evict_unpinned_excluding_locked(protected, needed)
-                        if evicted <= 0:
+                # Hold vmm_pool._lock continuously across needed check, eviction/map_range, and pin
+                # increment so partially_unload / vbars_free cannot evict between map and pin.
+                with self.vmm_pool._lock:
+                    chunks = self._chunks_for_range(offset, nbytes)
+                    protected = {c.chunk_idx for c in chunks}
+                    needed = sum(c.size_bytes for c in chunks if not c.mapped)
+                    has_invalid = any(not c.content_valid for c in chunks)
+                    if needed > 0 and (self.vmm_pool.mapped_bytes + needed) > self._watermark_limit_bytes:
+                        excess = (self.vmm_pool.mapped_bytes + needed) - self._watermark_limit_bytes
+                        self._evict_unpinned_excluding_locked(protected, excess)
+                        if (self.vmm_pool.mapped_bytes + needed) > self._watermark_limit_bytes:
                             return None
+
+                    if needed > 0 or has_invalid:
+                        pre_mapped = {c.chunk_idx for c in chunks if c.mapped and c.content_valid}
+
+                        def _rollback_partial() -> None:
+                            rolled = 0
+                            for c in chunks:
+                                if c.mapped and c.chunk_idx not in pre_mapped and c.pin_count == 0:
+                                    try:
+                                        # save_shadow=True so any chunk whose shadow_cpu was cleared
+                                        # after restoring is re-saved before unmapping on second-chunk OOM!
+                                        self.vmm_pool._evict_chunk(c, save_shadow=True)
+                                        rolled += c.size_bytes
+                                    except Exception:
+                                        logger.warning("Fault OOM rollback failed for chunk %d", c.chunk_idx, exc_info=True)
+                            if rolled > 0:
+                                self.vmm_pool._notify_mapped_change()
+
                         try:
                             self.vmm_pool.map_range(offset, nbytes)
                         except (_OOM_EXCEPTION, MemoryError):
                             _rollback_partial()
-                            return None
+                            # Cooperative self-eviction of unpinned chunks outside target range, then retry once.
+                            evicted = self._evict_unpinned_excluding_locked(protected, needed)
+                            if evicted <= 0:
+                                return None
+                            try:
+                                self.vmm_pool.map_range(offset, nbytes)
+                            except (_OOM_EXCEPTION, MemoryError):
+                                _rollback_partial()
+                                return None
 
-                for c in chunks:
-                    if not c.mapped or not c.content_valid:
-                        raise RuntimeError(
-                            f"Fault failed: chunk {c.chunk_idx} is not validly mapped"
-                        )
-                for c in chunks:
-                    c.pin_count += 1
+                    for c in chunks:
+                        if not c.mapped or not c.content_valid:
+                            raise RuntimeError(
+                                f"Fault failed: chunk {c.chunk_idx} is not validly mapped"
+                            )
+                    for c in chunks:
+                        c.pin_count += 1
 
-                self._watermark_bytes = max(self._watermark_bytes, self.vmm_pool.mapped_bytes)
-                sig_len = max(len(chunks), nbytes // max(1, self.page_size) + 2)
-                signature = (ctypes.c_uint32 * sig_len)()
-                for i, c in enumerate(chunks):
-                    signature[i] = ctypes.c_uint32(c.serial & 0xFFFFFFFF)
-                return signature
+                    self._watermark_bytes = max(self._watermark_bytes, self.vmm_pool.mapped_bytes)
+                    sig_len = max(len(chunks), nbytes // max(1, self.page_size) + 2)
+                    signature = (ctypes.c_uint32 * sig_len)()
+                    for i, c in enumerate(chunks):
+                        signature[i] = ctypes.c_uint32(c.serial & 0xFFFFFFFF)
+                    return signature
+        finally:
+            if pool_to_flush is not None:
+                pool_to_flush._flush_pageout_listeners()
 
     def unpin(self, alloc: int, size: int) -> None:
         with self._lock:
@@ -3424,7 +3457,7 @@ class VmmModelPatcherDynamic(ModelPatcherDynamic):
         )
 
     def route_to_native_if_unsupported(self) -> Any:
-        """Route patched/LoRA models to native ``ModelPatcher`` before VMM allocation."""
+        """Route patched/LoRA models to native ``ModelPatcher`` before VMM allocation, preserving all state."""
         if not self.has_unsupported_patcher_features():
             return self
         if self.cached_patcher_init is not None:
@@ -3440,15 +3473,24 @@ class VmmModelPatcherDynamic(ModelPatcherDynamic):
         native.patches_uuid = self.patches_uuid
         native.object_patches = self.object_patches.copy()
         native.weight_wrapper_patches = self.weight_wrapper_patches.copy()
+        native.model_options = copy.deepcopy(getattr(self, "model_options", {}))
+        native.force_cast_weights = bool(getattr(self, "force_cast_weights", False))
         native.attachments = dict(self.attachments)
         for k, c in self.callbacks.items():
             native.callbacks[k] = {k1: c1.copy() for k1, c1 in c.items()}
         for k, c in self.wrappers.items():
             native.wrappers[k] = {k1: c1.copy() for k1, c1 in c.items()}
-        if hasattr(self, "hook_patches"):
+        if getattr(self, "hooks", None) is not None:
+            native.hooks = self.hooks.clone() if hasattr(self.hooks, "clone") else copy.copy(self.hooks)
+        if getattr(self, "forced_hooks", None) is not None:
+            native.forced_hooks = self.forced_hooks.clone() if hasattr(self.forced_hooks, "clone") else copy.copy(self.forced_hooks)
+        if getattr(self, "hook_patches", None) is not None:
             native.hook_patches = dict(self.hook_patches)
-        if hasattr(self, "injections"):
+        if getattr(self, "hook_patches_backup", None) is not None:
+            native.hook_patches_backup = dict(self.hook_patches_backup)
+        if getattr(self, "injections", None) is not None:
             native.injections = dict(self.injections)
+        native.parent = getattr(self, "parent", None)
         return native
 
     def _check_unsupported_patcher_features(self) -> None:
@@ -4650,8 +4692,13 @@ class ShadowArcExpertSlabCache:
                 pin=pin,
             )
 
-    def evict_unpinned(self, max_slots: Optional[int] = None) -> int:
-        """Cooperatively evict up to ``max_slots`` unpinned resident slots (returns freed bytes)."""
+    def evict_unpinned_detailed(
+        self,
+        max_slots: Optional[int] = None,
+        *,
+        unmap_vmm: bool = False,
+    ) -> dict[str, int]:
+        """Cooperatively evict unpinned logical slots and report logical vs physical freed bytes separately."""
         with self._lock:
             limit = self.num_slots if max_slots is None else max(0, int(max_slots))
             evicted = 0
@@ -4676,7 +4723,24 @@ class ShadowArcExpertSlabCache:
                     continue
                 break
             self._trim_ghosts_locked()
-            return evicted * self.slot_bytes
+            logical_bytes = evicted * self.slot_bytes
+            pool = self.vmm_pool
+
+        if pool is None:
+            physical_freed = logical_bytes
+        elif unmap_vmm and logical_bytes > 0:
+            physical_freed = int(pool.unmap_bytes(logical_bytes, save_shadow=False, respect_pins=True))
+        else:
+            physical_freed = 0
+        return {
+            "logical_slots_evicted": evicted,
+            "logical_bytes_evicted": logical_bytes,
+            "physical_bytes_freed": physical_freed,
+        }
+
+    def evict_unpinned(self, max_slots: Optional[int] = None, *, unmap_vmm: bool = False) -> int:
+        """Cooperatively evict up to ``max_slots`` unpinned slots, returning physically reclaimed bytes."""
+        return self.evict_unpinned_detailed(max_slots=max_slots, unmap_vmm=unmap_vmm)["physical_bytes_freed"]
 
     def clear(self) -> int:
         """Clear all resident and shadow entries (releases physical pins and resets slots to free)."""

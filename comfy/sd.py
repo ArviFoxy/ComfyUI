@@ -278,7 +278,7 @@ class CLIP:
         model_management.archive_model_dtypes(self.cond_stage_model)
 
         self.tokenizer = tokenizer(embedding_directory=embedding_directory, tokenizer_data=tokenizer_data)
-        self.tokenizer_metadata = {k: v for k, v in tokenizer_data.items() if (k.endswith("_tokenizer_json") or k.endswith("_config_json")) and isinstance(v, str)}
+        self.tokenizer_metadata = {k: v for k, v in tokenizer_data.items() if (k.endswith("_tokenizer_json") or k == "qwen4_config_json") and isinstance(v, str)}
         te_disable_dynamic = disable_dynamic or getattr(self.cond_stage_model, "disable_offload", False)
         ModelPatcher = comfy.model_patcher.ModelPatcher if te_disable_dynamic else comfy.model_patcher.CoreModelPatcher
         self.patcher = ModelPatcher(self.cond_stage_model, load_device=load_device, offload_device=offload_device, fast_disk=comfy.storage.state_dict_fast_disk(state_dict))
@@ -1737,7 +1737,7 @@ def load_clip(ckpt_paths, embedding_directory=None, clip_type=CLIPType.STABLE_DI
         if model_options.get("custom_operations", None) is None:
             sd, metadata = comfy.utils.convert_old_quants(sd, model_prefix="", metadata=metadata)
         for k, v in (metadata or {}).items():
-            if k.endswith("_tokenizer_json") or k.endswith("_config_json"):
+            if k.endswith("_tokenizer_json") or k == "qwen4_config_json":
                 if k in tokenizer_data and tokenizer_data[k] != v:
                     raise ValueError("Conflicting embedded metadata: {}".format(k))
                 tokenizer_data[k] = v

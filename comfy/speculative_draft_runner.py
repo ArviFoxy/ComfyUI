@@ -19,6 +19,7 @@ resident 16 GB RTX 5080 vs 8 GB RTX 5060 Shadow-ARC expert streaming).
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import json
 import statistics
@@ -168,10 +169,12 @@ class ExternalDraftModelAdapter:
         *,
         on_accept_fn: Optional[Callable[[torch.Tensor, int], None]] = None,
         reset_fn: Optional[Callable[[], None]] = None,
+        is_deterministic: bool = False,
     ) -> None:
         self._step_fn = step_fn
         self._on_accept_fn = on_accept_fn
         self._reset_fn = reset_fn
+        self._is_deterministic = bool(is_deterministic)
 
     def propose(
         self,
@@ -191,6 +194,7 @@ class ExternalDraftModelAdapter:
             draft_tok_ids=draft_ids.to(dtype=torch.long),
             draft_logits=draft_logits,
             draft_ms=draft_ms,
+            is_deterministic=self._is_deterministic,
         )
 
     def on_accept(self, accepted_tokens: torch.Tensor, accepted_count: int) -> None:
@@ -348,31 +352,82 @@ class HybridStateCheckpointer:
         self._caches = list(caches)
         self._snapshot_fn = snapshot_fn
         self._restore_fn = restore_fn
-        self._saved_linear: list[tuple[Any, Any, int]] = []
-        self._saved_indices: list[tuple[Any, int]] = []
+        self._saved_linear: list[tuple[Any, Any, int, dict[str, tuple[Any, str, torch.Tensor]], Optional[list[Any]]]] = []
+        self._saved_indices: list[tuple[Any, int, dict[str, tuple[Any, str, torch.Tensor]]]] = []
         self._saved_custom: Any = None
+        self.last_rollback_needed_replay: bool = False
+
+    @staticmethod
+    def _snapshot_mutable_tensors(kv: Any) -> dict[str, tuple[Any, str, torch.Tensor]]:
+        """Snapshot in-place recurrent/conv/PLE tensor buffers that cannot be undone by index decrement alone."""
+        if getattr(kv, "supports_native_recurrent_rollback", False):
+            return {}
+        is_inplace_state = (
+            hasattr(kv, "conv_state")
+            or hasattr(kv, "recurrent_state")
+            or hasattr(kv, "token_history")
+        )
+        if not is_inplace_state:
+            return {}
+        snaps: dict[str, tuple[Any, str, torch.Tensor]] = {}
+        st_fn = getattr(kv, "state_tensors", None)
+        if callable(st_fn):
+            raw = st_fn()
+            if isinstance(raw, dict):
+                for name, entry in raw.items():
+                    if isinstance(entry, tuple) and len(entry) == 2:
+                        owner, field_name = entry
+                        t = getattr(owner, field_name, None)
+                        if isinstance(t, torch.Tensor) and not t.is_meta:
+                            snaps[str(name)] = (owner, str(field_name), t.detach().clone())
+                    elif isinstance(entry, torch.Tensor) and not entry.is_meta:
+                        snaps[str(name)] = (kv, str(name), entry.detach().clone())
+        else:
+            for attr in ("key", "value"):
+                t = getattr(kv, attr, None)
+                if isinstance(t, torch.Tensor) and not t.is_meta:
+                    snaps[attr] = (kv, attr, t.detach().clone())
+        return snaps
+
+    @staticmethod
+    def _restore_mutable_tensors(snaps: dict[str, tuple[Any, str, torch.Tensor]]) -> None:
+        for _name, (owner, field_name, saved_t) in snaps.items():
+            cur = getattr(owner, field_name, None)
+            if isinstance(cur, torch.Tensor) and cur.shape == saved_t.shape and cur.dtype == saved_t.dtype:
+                cur.copy_(saved_t)
+            else:
+                setattr(owner, field_name, saved_t.clone())
 
     def checkpoint(self) -> None:
         self._saved_linear.clear()
         self._saved_indices.clear()
+        self.last_rollback_needed_replay = False
         for kv in self._caches:
+            mut_snaps = self._snapshot_mutable_tensors(kv)
+            tok_hist = list(kv.token_history) if hasattr(kv, "token_history") and isinstance(kv.token_history, list) else None
             if hasattr(kv, "checkpoint_state") and callable(kv.checkpoint_state):
                 base_idx = int(getattr(kv, "index", 0))
-                self._saved_linear.append((kv, kv.checkpoint_state(), base_idx))
+                self._saved_linear.append((kv, copy.deepcopy(kv.checkpoint_state()), base_idx, mut_snaps, tok_hist))
             elif hasattr(kv, "index"):
-                self._saved_indices.append((kv, int(kv.index)))
+                self._saved_indices.append((kv, int(kv.index), mut_snaps))
         if self._snapshot_fn is not None:
             self._saved_custom = self._snapshot_fn()
 
     def restore_all(self) -> None:
-        """Transactionally restore all caches to their exact pre-step checkpoint."""
-        for kv, saved, base_idx in self._saved_linear:
+        """Transactionally restore all caches (including mutable recurrent/conv/PLE buffers) to pre-step checkpoint."""
+        for kv, saved, base_idx, mut_snaps, tok_hist in self._saved_linear:
             if hasattr(kv, "restore_state") and callable(kv.restore_state):
-                kv.restore_state(saved)
+                kv.restore_state(copy.deepcopy(saved))
             elif hasattr(kv, "index"):
                 kv.index = base_idx
-        for kv, base_idx in self._saved_indices:
+            if mut_snaps:
+                self._restore_mutable_tensors(mut_snaps)
+            if tok_hist is not None:
+                kv.token_history = list(tok_hist)
+        for kv, base_idx, mut_snaps in self._saved_indices:
             kv.index = base_idx
+            if mut_snaps:
+                self._restore_mutable_tensors(mut_snaps)
         if self._restore_fn is not None:
             self._restore_fn(self._saved_custom, 0)
 
@@ -382,40 +437,71 @@ class HybridStateCheckpointer:
         accepted_draft_count: int,
         total_draft_k: int,
         path: Optional[Sequence[int]] = None,
-    ) -> None:
+        replay_fn: Optional[Callable[[], None]] = None,
+    ) -> bool:
         """Advance state by ``accepted_draft_count + 1`` tokens and discard rejected suffix.
 
-        Matches ComfyUI's real ``LinearKV`` and ``FixedKVState`` ``commit_path(base, path)``
-        ABI: skips unnecessary compaction on full-accept linear chains and passes
-        ``(base_index, list(path))`` when compacting non-linear tree paths.
+        For in-place recurrent/conv/PLE caches lacking native ``rollback()``, restores the
+        pre-step tensor snapshots on partial rejection and replays the committed prefix via
+        ``replay_fn`` (if supplied). Returns ``True`` if a snapshot restore required replay.
         """
         accepted_total = int(accepted_draft_count) + 1
         if accepted_total <= 0:
             self.restore_all()
-            return
+            return False
         rejected = max(0, int(total_draft_k) - int(accepted_draft_count))
         is_linear_identity = path is None or list(path) == list(range(len(path)))
-        for kv, saved, base_idx in self._saved_linear:
+        needs_replay = False
+        for kv, saved, base_idx, mut_snaps, tok_hist in self._saved_linear:
             if path is not None and not is_linear_identity:
                 if hasattr(kv, "commit_path") and callable(kv.commit_path):
                     kv.commit_path(base_idx, list(path))
                 if rejected > 0 and hasattr(kv, "rollback") and callable(kv.rollback):
                     kv.rollback(rejected)
+                elif mut_snaps:
+                    if hasattr(kv, "restore_state") and callable(kv.restore_state):
+                        kv.restore_state(copy.deepcopy(saved))
+                    self._restore_mutable_tensors(mut_snaps)
+                    if tok_hist is not None:
+                        kv.token_history = list(tok_hist)
+                    needs_replay = True
             elif rejected == 0:
-                # Full-accept linear chain: rows 0..accepted_total-1 are already contiguous,
-                # matching ComfyUI Qwen35 LinearKV / FixedKVState semantics (no compaction needed).
                 pass
             else:
-                if hasattr(kv, "rollback") and callable(kv.rollback):
+                if mut_snaps or tok_hist is not None:
+                    if hasattr(kv, "restore_state") and callable(kv.restore_state):
+                        kv.restore_state(copy.deepcopy(saved))
+                    if mut_snaps:
+                        self._restore_mutable_tensors(mut_snaps)
+                    if tok_hist is not None:
+                        kv.token_history = list(tok_hist)
+                    needs_replay = True
+                elif hasattr(kv, "rollback") and callable(kv.rollback):
                     kv.rollback(rejected)
                 elif hasattr(kv, "restore_state") and callable(kv.restore_state):
-                    kv.restore_state(saved)
-        for kv, base_idx in self._saved_indices:
+                    kv.restore_state(copy.deepcopy(saved))
+        for kv, base_idx, mut_snaps in self._saved_indices:
             if path is not None and not is_linear_identity and hasattr(kv, "commit_path") and callable(kv.commit_path):
                 kv.commit_path(base_idx, list(path))
-            kv.index = base_idx + accepted_total
+            if rejected > 0 and mut_snaps:
+                self._restore_mutable_tensors(mut_snaps)
+                kv.index = base_idx
+                needs_replay = True
+            else:
+                kv.index = base_idx + accepted_total
         if self._restore_fn is not None and (rejected > 0 or not is_linear_identity):
             self._restore_fn(self._saved_custom, accepted_total)
+        if needs_replay and replay_fn is not None:
+            # Also rewind any non-mutated attention KV indices to base_idx before prefix replay
+            # so target_forward_fn advances every cache uniformly by accepted_total.
+            for kv, saved, base_idx, mut_snaps, _ in self._saved_linear:
+                if not mut_snaps and hasattr(kv, "restore_state") and callable(kv.restore_state):
+                    kv.restore_state(copy.deepcopy(saved))
+            for kv, base_idx, _ in self._saved_indices:
+                kv.index = base_idx
+            replay_fn()
+        self.last_rollback_needed_replay = needs_replay
+        return needs_replay
 
 
 # =============================================================================
@@ -974,9 +1060,11 @@ class SpeculativeDraftRunner:
                 committed_draft_count = actual_emitted - 1
 
                 t_rb0 = time.perf_counter()
+                committed_prefix = verify_input[:, :actual_emitted].contiguous()
                 self.checkpointer.commit_or_rollback(
                     accepted_draft_count=committed_draft_count,
                     total_draft_k=eff_k,
+                    replay_fn=lambda: target_forward_fn(committed_prefix, pos),
                 )
                 self.draft_adapter.on_accept(
                     vres.next_tokens[:, :actual_emitted],
@@ -1161,7 +1249,10 @@ def run_piece_differentiation_benchmark(
             cur = nxt
         return torch.cat(ids_list, dim=1), torch.cat(lg_list, dim=1)
 
-    draft = ExternalDraftModelAdapter(_draft_step)
+    def _reset_draft() -> None:
+        draft_state["calls"] = 0
+
+    draft = ExternalDraftModelAdapter(_draft_step, reset_fn=_reset_draft, is_deterministic=True)
 
     # Warmup NVRTC modules (K2 MoE ops + #404 zero_mat_spec_verify) before timing any arm
     _warm_t = torch.tensor([[1]], device=dev, dtype=torch.long)
@@ -1182,14 +1273,17 @@ def run_piece_differentiation_benchmark(
     s_k1 = r_k1.generate(seed_token=1, target_forward_fn=_target_fwd, max_new_tokens=num_tokens, draft_k=0, temperature=0.0, device=dev)
 
     # Piece 2: Draft greedy (must match K=1 token-for-token!)
+    draft.reset()
     r_spec_g = SpeculativeDraftRunner(profile=dataclasses.replace(profile, verify_mode="greedy"), draft_adapter=draft, expert_cache=expert_cache)
     s_spec_g = r_spec_g.generate(seed_token=1, target_forward_fn=_target_fwd, max_new_tokens=num_tokens, draft_k=eff_k, temperature=0.0, device=dev)
     greedy_mismatches = sum(1 for a, b in zip(s_k1.tokens, s_spec_g.tokens) if a != b)
 
     # Piece 3: Stochastic materialized vs #404 zero_mat_spec_verify
+    draft.reset()
     r_mat = SpeculativeDraftRunner(profile=dataclasses.replace(profile, verify_mode="materialized"), draft_adapter=draft)
     s_mat = r_mat.generate(seed_token=1, target_forward_fn=_target_fwd, max_new_tokens=num_tokens, draft_k=eff_k, temperature=0.7, top_p=0.95, seed=7, device=dev)
 
+    draft.reset()
     r_zm = SpeculativeDraftRunner(profile=dataclasses.replace(profile, verify_mode="zero_mat"), draft_adapter=draft)
     s_zm = r_zm.generate(seed_token=1, target_forward_fn=_target_fwd, max_new_tokens=num_tokens, draft_k=eff_k, temperature=0.7, top_p=0.95, seed=7, device=dev)
 

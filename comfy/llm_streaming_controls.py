@@ -14,6 +14,7 @@ Combines:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import os
@@ -26,7 +27,6 @@ from typing import Any, Callable, Optional, Sequence
 import torch
 
 import comfy.model_management
-from comfy.hybrid_prefix_cache import evict_registered_prefix_caches
 
 logger = logging.getLogger("comfy.llm_streaming_controls")
 
@@ -109,13 +109,22 @@ def _validate_int_not_bool(val: Any, name: str, *, min_val: int = 0) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _evict_registered_prefix_caches_lazy(target_bytes: int, **kwargs: Any) -> int:
+    """Lazy-import optional hybrid_prefix_cache eviction so llm_streaming_controls stays standalone."""
+    try:
+        from comfy.hybrid_prefix_cache import evict_registered_prefix_caches
+    except ImportError:
+        return 0
+    return int(evict_registered_prefix_caches(target_bytes, **kwargs))
+
+
 def _vbars_prefix_cache_release_hook(
     target_bytes: int, device: Optional[Any] = None
 ) -> int:
     if device is not None:
-        return evict_registered_prefix_caches(target_bytes, device=device)
+        return _evict_registered_prefix_caches_lazy(target_bytes, device=device)
     device_type = "cuda" if torch.cuda.is_available() else None
-    return evict_registered_prefix_caches(target_bytes, device_type=device_type)
+    return _evict_registered_prefix_caches_lazy(target_bytes, device_type=device_type)
 
 
 def releasable_streaming_memory_bytes(device: Optional[Any] = None) -> int:
@@ -147,9 +156,9 @@ def _model_management_pressure_reclaim(
         return 0
     try:
         if device is not None:
-            freed += max(0, int(evict_registered_prefix_caches(want, device=device)))
+            freed += max(0, int(_evict_registered_prefix_caches_lazy(want, device=device)))
         else:
-            freed += max(0, int(evict_registered_prefix_caches(want)))
+            freed += max(0, int(_evict_registered_prefix_caches_lazy(want)))
     except Exception:
         logger.debug("Prefix cache pressure reclaim failed", exc_info=True)
 
@@ -679,6 +688,7 @@ class LlmStreamingSession:
         sampler_params: Optional[SamplerParams] = None,
         cancel_event: Optional[threading.Event] = None,
         enforce_kv_capacity: bool = False,
+        stop_tokens: Optional[Sequence[int]] = None,
     ) -> dict[str, Any]:
         """Run token-by-token streaming generation honoring ComfyUI and request-local interrupts."""
         if sampling is not None and sampler_params is not None:
@@ -719,6 +729,7 @@ class LlmStreamingSession:
 
         seed_i64 = _normalize_seed_int64(cfg.seed)
         generator: Optional[torch.Generator] = None
+        stop_set = {int(s) for s in stop_tokens} if stop_tokens is not None else set()
         emitted_parts: list[str] = []
         window_emitted: str = ""
         decode_window: list[int] = []
@@ -810,6 +821,8 @@ class LlmStreamingSession:
                             total_step_us=total_step_us,
                         )
                     )
+                    if tok_id in stop_set:
+                        break
                 except comfy.model_management.InterruptProcessingException as exc:
                     unwind_ms = self._unwind_on_interrupt(
                         exc, release_vmm_on_interrupt=release_vmm_on_interrupt
@@ -1088,6 +1101,28 @@ def _gqa_causal_fp32_reference(
     return torch.einsum("mhs,hsd->mhd", p, vf).to(dtype=q.dtype)
 
 
+_OP_ACCEPTS_KV_LEN_CACHE: dict[int, bool] = {}
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    if fn is None:
+        return False
+    key = id(fn)
+    cached = _OP_ACCEPTS_KV_LEN_CACHE.get(key) if kwarg == "kv_len" else None
+    if cached is not None:
+        return cached
+    try:
+        sig = inspect.signature(fn)
+        ok = kwarg in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except Exception:
+        ok = False
+    if kwarg == "kv_len":
+        _OP_ACCEPTS_KV_LEN_CACHE[key] = ok
+    return ok
+
+
 def gqa_d256_int8_sink5_attention(
     q: torch.Tensor,
     k_sink: torch.Tensor,
@@ -1099,25 +1134,23 @@ def gqa_d256_int8_sink5_attention(
     *,
     start: int = 0,
     scale: Optional[float] = None,
+    kv_len: Optional[int] = None,
     use_kernels: bool = True,
     counters: Optional[Any] = None,
 ) -> torch.Tensor:
     """Fused BF16/FP16 sink-prefix + INT8 tail GQA attention (``D == 256`` accelerated).
 
-    Supports both decode (``M == 1`` or ``M <= 8`` past sink prefix) and causal prefill
-    (``M > 1``) using ``comfy_kitchen``'s ``qsa_gqa_d256_i8_prefill`` (parallel ``q_grid``)
-    and ``gqa_d256_sink_merge_bf16`` (single-launch FP32 online LSE merge) when available
-    on CUDA, with an exact PyTorch fallback on CPU, non-256 ``head_dim``, or older wheels.
-
-    Shapes:
-      - ``q``: ``[M, H_q, D]`` (``bf16`` or ``fp16``)
-      - ``k_sink``, ``v_sink``: ``[H_kv, S_sink, D]`` (active BF16/FP16 sink keys, ``0 <= S_sink <= 32``)
-      - ``k_i8``, ``v_i8``: optional ``[H_kv, S_tail, D // 4]`` ``int32`` packed INT8 tail
-      - ``k_sc``, ``v_sc``: optional ``[H_kv, S_tail]`` ``float32`` per-token scales
+    Supports strided preallocated INT8 KV buffers via ``kv_len`` (eliminating active-tail
+    contiguous copies when kitchen supports ``kv_len``), stage-1-only prefill before
+    ``gqa_d256_sink_merge_bf16`` (eliminating wasted double merges), and an exact PyTorch
+    fallback on CPU, non-256 ``head_dim``, or older wheels.
     """
     m, h_q, d = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
     h_kv, s_sink = int(k_sink.shape[0]), int(k_sink.shape[1])
-    s_tail = int(k_i8.shape[1]) if (k_i8 is not None and k_i8.numel() > 0) else 0
+    k_cap = int(k_i8.shape[1]) if (k_i8 is not None and k_i8.numel() > 0) else 0
+    s_tail = int(kv_len) if kv_len is not None else k_cap
+    if s_tail < 0 or s_tail > k_cap:
+        raise ValueError(f"kv_len={s_tail} out of range [0, {k_cap}]")
     if m == 0 or (s_sink == 0 and s_tail == 0):
         return torch.zeros_like(q)
     eff_scale = (float(d) ** -0.5) if scale is None else float(scale)
@@ -1138,20 +1171,22 @@ def gqa_d256_int8_sink5_attention(
     if can_cuda:
         sink_merge_op = resolve_comfy_kitchen_nvrtc_op("gqa_d256_sink_merge_bf16", q.device)
         prefill_i8_op = resolve_comfy_kitchen_nvrtc_op("qsa_gqa_d256_i8_prefill", q.device)
+        prefill_stage1_fn = resolve_comfy_kitchen_nvrtc_op("qsa_gqa_d256_i8_prefill_stage1", q.device)
         stage1_i8_fn = None
         choose_splits_fn = None
         try:
-            from comfy_kitchen.backends.nvrtc.mt8_butterfly_gqa_kernels import (  # type: ignore
-                choose_mt8_gqa_splits,
-                mt8_butterfly_gqa_d256_int8_stage1_cuda,
-            )
+            import comfy_kitchen.backends.nvrtc.mt8_butterfly_gqa_kernels as _mt8_mod  # type: ignore
 
-            stage1_i8_fn = mt8_butterfly_gqa_d256_int8_stage1_cuda
-            choose_splits_fn = choose_mt8_gqa_splits
+            stage1_i8_fn = getattr(_mt8_mod, "mt8_butterfly_gqa_d256_int8_stage1_cuda", None)
+            choose_splits_fn = getattr(_mt8_mod, "choose_mt8_gqa_splits", None)
+            if prefill_stage1_fn is None:
+                prefill_stage1_fn = getattr(_mt8_mod, "qsa_gqa_d256_i8_prefill_stage1_cuda", None)
         except Exception:
             pass
 
-        if sink_merge_op is not None and (s_tail == 0 or prefill_i8_op is not None or stage1_i8_fn is not None):
+        if sink_merge_op is not None and (
+            s_tail == 0 or prefill_stage1_fn is not None or prefill_i8_op is not None or stage1_i8_fn is not None
+        ):
             # Case 1: All cached tokens fit inside the BF16 sink prefix (S_tail == 0).
             if s_tail == 0:
                 if m == 1 and start >= s_sink - 1:
@@ -1163,16 +1198,30 @@ def gqa_d256_int8_sink5_attention(
 
             assert k_i8 is not None and k_sc is not None and v_i8 is not None and v_sc is not None
 
+            def _prep_kv_args(fn: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+                if s_tail == k_cap:
+                    return k_i8, k_sc, v_i8, v_sc, {}
+                if _callable_accepts_kwarg(fn, "kv_len"):
+                    return k_i8, k_sc, v_i8, v_sc, {"kv_len": s_tail}
+                return (
+                    k_i8[:, :s_tail],
+                    k_sc[:, :s_tail],
+                    v_i8[:, :s_tail],
+                    v_sc[:, :s_tail],
+                    {},
+                )
+
             def _run_post_sink(q_sub: torch.Tensor) -> torch.Tensor:
                 m_sub = int(q_sub.shape[0])
                 if s_sink == 0 and m_sub > 1 and prefill_i8_op is not None:
+                    ki, ksc, vi, vsc, kv_kw = _prep_kv_args(prefill_i8_op)
                     out_sub = prefill_i8_op(
-                        q_sub, k_i8, k_sc, v_i8, v_sc, causal=True, scale=eff_scale
+                        q_sub, ki, ksc, vi, vsc, causal=True, scale=eff_scale, **kv_kw
                     )
                     if counters is not None and hasattr(counters, "gqa_i8_prefill_calls"):
                         counters.gqa_i8_prefill_calls += 1
                     return out_sub
-                if m_sub > 1 and prefill_i8_op is not None:
+                if m_sub > 1 and (prefill_stage1_fn is not None or prefill_i8_op is not None):
                     props = torch.cuda.get_device_properties(q_sub.device)
                     mt = 4 if m_sub <= 4 else 8
                     if choose_splits_fn is not None:
@@ -1190,17 +1239,35 @@ def gqa_d256_int8_sink5_attention(
                     part_o = torch.empty((m_sub, h_q, n_splits, 256), dtype=torch.float32, device=q_sub.device)
                     part_m = torch.empty((m_sub, h_q, n_splits), dtype=torch.float32, device=q_sub.device)
                     part_l = torch.empty((m_sub, h_q, n_splits), dtype=torch.float32, device=q_sub.device)
-                    prefill_i8_op(
-                        q_sub,
-                        k_i8,
-                        k_sc,
-                        v_i8,
-                        v_sc,
-                        causal=True,
-                        n_splits=n_splits,
-                        scale=eff_scale,
-                        workspace=(part_o, part_m, part_l),
-                    )
+                    if prefill_stage1_fn is not None:
+                        ki, ksc, vi, vsc, kv_kw = _prep_kv_args(prefill_stage1_fn)
+                        part_o, part_m, part_l = prefill_stage1_fn(
+                            q_sub,
+                            ki,
+                            ksc,
+                            vi,
+                            vsc,
+                            causal=True,
+                            n_splits=n_splits,
+                            scale=eff_scale,
+                            workspace=(part_o, part_m, part_l),
+                            **kv_kw,
+                        )
+                    else:
+                        assert prefill_i8_op is not None
+                        ki, ksc, vi, vsc, kv_kw = _prep_kv_args(prefill_i8_op)
+                        prefill_i8_op(
+                            q_sub,
+                            ki,
+                            ksc,
+                            vi,
+                            vsc,
+                            causal=True,
+                            n_splits=n_splits,
+                            scale=eff_scale,
+                            workspace=(part_o, part_m, part_l),
+                            **kv_kw,
+                        )
                     if counters is not None and hasattr(counters, "gqa_i8_prefill_calls"):
                         counters.gqa_i8_prefill_calls += 1
                     out_sub = sink_merge_op(
@@ -1212,8 +1279,9 @@ def gqa_d256_int8_sink5_attention(
 
                 # Decode (m_sub == 1) or fallback when only stage1_i8_fn is available
                 if stage1_i8_fn is not None:
+                    ki, ksc, vi, vsc, kv_kw = _prep_kv_args(stage1_i8_fn)
                     part_o, part_m, part_l = stage1_i8_fn(
-                        q_sub, k_i8, k_sc, v_i8, v_sc, causal=(m_sub > 1), scale=eff_scale
+                        q_sub, ki, ksc, vi, vsc, causal=(m_sub > 1), scale=eff_scale, **kv_kw
                     )
                 else:
                     assert prefill_i8_op is not None
@@ -1225,16 +1293,18 @@ def gqa_d256_int8_sink5_attention(
                     part_o = torch.empty((m_sub, h_q, n_splits, 256), dtype=torch.float32, device=q_sub.device)
                     part_m = torch.empty((m_sub, h_q, n_splits), dtype=torch.float32, device=q_sub.device)
                     part_l = torch.empty((m_sub, h_q, n_splits), dtype=torch.float32, device=q_sub.device)
+                    ki, ksc, vi, vsc, kv_kw = _prep_kv_args(prefill_i8_op)
                     prefill_i8_op(
                         q_sub,
-                        k_i8,
-                        k_sc,
-                        v_i8,
-                        v_sc,
+                        ki,
+                        ksc,
+                        vi,
+                        vsc,
                         causal=(m_sub > 1),
                         n_splits=n_splits,
                         scale=eff_scale,
                         workspace=(part_o, part_m, part_l),
+                        **kv_kw,
                     )
                 out_sub = sink_merge_op(
                     q_sub, k_sink, v_sink, part_o, part_m, part_l, scale=eff_scale
@@ -1258,9 +1328,15 @@ def gqa_d256_int8_sink5_attention(
             return torch.cat([out_early, out_post], dim=0)
 
     # Exact PyTorch fallback (CPU, non-256 head_dim, or older comfy-kitchen wheel)
+    if counters is not None and hasattr(counters, "gqa_sink5_pytorch_fallback_calls"):
+        counters.gqa_sink5_pytorch_fallback_calls += 1
     if s_tail > 0 and k_i8 is not None and k_sc is not None and v_i8 is not None and v_sc is not None:
-        k_tail_deq = dequantize_kv_int8_butterfly(k_i8, k_sc, out_dtype=torch.float32)
-        v_tail_deq = dequantize_kv_int8_butterfly(v_i8, v_sc, out_dtype=torch.float32)
+        ki_act = k_i8[:, :s_tail] if s_tail < k_cap else k_i8
+        ksc_act = k_sc[:, :s_tail] if s_tail < k_cap else k_sc
+        vi_act = v_i8[:, :s_tail] if s_tail < k_cap else v_i8
+        vsc_act = v_sc[:, :s_tail] if s_tail < k_cap else v_sc
+        k_tail_deq = dequantize_kv_int8_butterfly(ki_act, ksc_act, out_dtype=torch.float32)
+        v_tail_deq = dequantize_kv_int8_butterfly(vi_act, vsc_act, out_dtype=torch.float32)
         if s_sink > 0:
             k_full = torch.cat([k_sink.float(), k_tail_deq], dim=1)
             v_full = torch.cat([v_sink.float(), v_tail_deq], dim=1)
@@ -1401,24 +1477,52 @@ def _normalize_hashable_config(cfg: Any) -> Any:
 
 def _infer_input_signature(
     inputs: Optional[Any],
-) -> tuple[Optional[str], Optional[tuple[tuple[int, int], ...]], Optional[tuple[tuple[int, ...], ...]], Optional[tuple[str, ...]]]:
+) -> tuple[Optional[str], Optional[tuple[Any, ...]], Optional[tuple[Any, ...]], Optional[tuple[Any, ...]]]:
+    """Extract a complete structural + storage + stride + offset + shape + dtype signature."""
     if inputs is None:
         return None, None, None, None
-    tensors: list[torch.Tensor] = []
-    if isinstance(inputs, torch.Tensor):
-        tensors = [inputs]
-    elif isinstance(inputs, (list, tuple)):
-        tensors = [t for t in inputs if isinstance(t, torch.Tensor)]
-    elif isinstance(inputs, dict):
-        tensors = [t for _, t in sorted(inputs.items()) if isinstance(t, torch.Tensor)]
-    if not tensors:
+    devs: list[str] = []
+    storage_entries: list[Any] = []
+    shape_entries: list[Any] = []
+    dtype_entries: list[Any] = []
+
+    def _walk(obj: Any, path: tuple[Any, ...]) -> None:
+        if isinstance(obj, torch.Tensor):
+            devs.append(str(obj.device))
+            storage_entries.append((
+                path,
+                int(obj.data_ptr()),
+                int(obj.storage_offset()),
+                tuple(int(s) for s in obj.stride()),
+                int(obj.numel() * obj.element_size()),
+            ))
+            shape_entries.append((path, tuple(int(d) for d in obj.shape)))
+            dtype_entries.append((path, str(obj.dtype)))
+        elif isinstance(obj, dict):
+            storage_entries.append((path, "dict", len(obj)))
+            for k in sorted(obj.keys(), key=str):
+                _walk(obj[k], path + (str(k),))
+        elif isinstance(obj, list):
+            storage_entries.append((path, "list", len(obj)))
+            for idx, item in enumerate(obj):
+                _walk(item, path + (idx,))
+        elif isinstance(obj, tuple):
+            storage_entries.append((path, "tuple", len(obj)))
+            for idx, item in enumerate(obj):
+                _walk(item, path + (idx,))
+        else:
+            storage_entries.append((path, "scalar", _normalize_hashable_config(obj)))
+
+    _walk(inputs, ())
+    if not devs and not storage_entries:
         return None, None, None, None
-    devs = tuple(str(t.device) for t in tensors)
-    dev_sig = devs[0] if len(set(devs)) == 1 else "|".join(devs)
-    storage_sig = tuple((int(t.data_ptr()), int(t.numel() * t.element_size())) for t in tensors)
-    shape_sig = tuple(tuple(int(d) for d in t.shape) for t in tensors)
-    dtype_sig = tuple(str(t.dtype) for t in tensors)
-    return dev_sig, storage_sig, shape_sig, dtype_sig
+    dev_sig = (devs[0] if len(set(devs)) == 1 else "|".join(devs)) if devs else None
+    return (
+        dev_sig,
+        tuple(storage_entries) if storage_entries else None,
+        tuple(shape_entries) if shape_entries else None,
+        tuple(dtype_entries) if dtype_entries else None,
+    )
 
 
 class GranularCudaGraphScheduler:

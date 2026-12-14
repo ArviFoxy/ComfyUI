@@ -408,7 +408,7 @@ class ModelPatcher:
     def model_size(self):
         if self.size > 0:
             return self.size
-        self.size = comfy.model_management.module_size(self.model)
+        self.size = comfy.model_management.module_size(self.model, exclude_host_only=True)
         return self.size
 
     def loaded_size(self):
@@ -969,9 +969,35 @@ class ModelPatcher:
         for key in list(self.pinned):
             self.unpin_weight(key)
 
+    def _move_model_excluding_host_only(self, device_to):
+        def _move(mod):
+            if getattr(mod, "_comfy_host_only", False):
+                return
+            for name, param in list(mod._parameters.items()):
+                if param is not None:
+                    mod._parameters[name] = torch.nn.Parameter(
+                        param.to(device_to), requires_grad=param.requires_grad
+                    )
+            for name, buf in list(mod._buffers.items()):
+                if buf is not None:
+                    mod._buffers[name] = buf.to(device_to)
+            for child in mod._modules.values():
+                if child is not None:
+                    _move(child)
+            adapter = getattr(mod, "_dp4a_adapter", None)
+            if adapter is not None and hasattr(adapter, "sync_from_module"):
+                adapter.sync_from_module(mod, lambda t: t.to(device_to))
+            dyn_bank = getattr(mod, "dyn_bank", None)
+            if dyn_bank is not None and hasattr(dyn_bank, "sync_from_module"):
+                dyn_bank.sync_from_module(mod)
+
+        _move(self.model)
+
     def _load_list(self, for_dynamic=False, default_device=None):
         loading = []
         for n, m in self.model.named_modules():
+            if getattr(m, "_comfy_host_only", False):
+                continue
             default = False
             params = { name: param for name, param in m.named_parameters(recurse=False) }
             for name, param in m.named_parameters(recurse=True):
@@ -1125,7 +1151,7 @@ class ModelPatcher:
                 logging.info("loaded completely; {} {:.2f} MB loaded, full load: {}".format(usable_stat, mem_counter / (1024 * 1024), full_load))
                 self.model.model_lowvram = False
                 if full_load:
-                    self.model.to(device_to)
+                    self._move_model_excluding_host_only(device_to)
                     mem_counter = self.model_size()
 
             self.model.lowvram_patch_counter += patch_counter
@@ -2111,6 +2137,8 @@ class ModelPatcherDynamic(ModelPatcher):
 
             for key, buf in self.model.named_buffers(recurse=True):
                 module, buf_name = comfy.utils.resolve_attr(self.model, key)
+                if getattr(module, "_comfy_host_only", False):
+                    continue
                 if key not in self.backup_buffers:
                     self.backup_buffers[key] = (module, buf)
                 model_dtype = getattr(module, buf_name + "_comfy_model_dtype", None)
