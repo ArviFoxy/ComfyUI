@@ -32,6 +32,7 @@ from comfy.llm_streaming_controls import (
     dequantize_kv_int8_butterfly,
     quantize_kv_by_format,
     quantize_kv_int8_group64,
+    register_prefix_cache_vbars_hook,
     releasable_streaming_memory_bytes,
 )
 from comfy.model_patcher import CallbacksMP, ModelPatcher
@@ -239,6 +240,7 @@ def test_hybrid_prefix_cache_full_state_and_pressure_reclaim() -> None:
     assert torch.equal(eng.qsa_k_scale[:, :, :3, :], orig_ks)
     assert torch.equal(eng.qsa_indexer_k_pooled, orig_pool)
     assert eng.ple_token_history == [1, 2, 3]
+    register_prefix_cache_vbars_hook()
     assert releasable_streaming_memory_bytes() >= pc.total_bytes
     mm.soft_empty_cache()
     assert pc.total_bytes == 0

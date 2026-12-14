@@ -74,6 +74,14 @@ ALLOWED_KV_FORMATS: tuple[str, ...] = (
     KV_FORMAT_INT8_BUTTERFLY_PER_TOKEN_FP32,
 )
 
+KV_CACHE_MODE_BF16: str = "bf16"
+KV_CACHE_MODE_INT8_SINK5: str = "int8_sink5"
+ALLOWED_KV_CACHE_MODES: tuple[str, ...] = (
+    KV_CACHE_MODE_BF16,
+    KV_CACHE_MODE_INT8_SINK5,
+)
+KV_INT8_SINK5_PREFIX_LEN: int = 5
+
 
 def _validate_positive_float_not_bool(
     val: Any, name: str, *, max_val: Optional[float] = None
@@ -1007,6 +1015,264 @@ def detect_comfy_kitchen_nvfp4() -> bool:
         return False
 
 
+def resolve_comfy_kitchen_nvrtc_op(
+    op_name: str,
+    device: Optional[Any] = None,
+) -> Optional[Callable[..., Any]]:
+    """Resolve an optional ``comfy_kitchen`` op (top-level or NVRTC backend) safely.
+
+    Returns ``None`` on older ``comfy-kitchen`` wheels or disabled backends so callers
+    can always fall back cleanly to PyTorch without raising ``ImportError`` or
+    ``AttributeError``.
+    """
+    try:
+        import comfy_kitchen as ck_mod  # type: ignore
+    except Exception:
+        return None
+    fn = getattr(ck_mod, op_name, None)
+    if callable(fn):
+        return fn
+    reg = getattr(ck_mod, "registry", None)
+    if reg is None:
+        return None
+    is_cuda = device is not None and torch.device(device).type == "cuda"
+    backend = "nvrtc_cuda" if is_cuda else "nvrtc_cpu"
+    try:
+        if reg.is_available(backend):
+            return reg.get_implementation(op_name, backend=backend)
+    except Exception:
+        return None
+    return None
+
+
+def detect_nvrtc_llm_kernels(device: Optional[Any] = None) -> dict[str, bool]:
+    """Probe availability of optional ``comfy_kitchen`` NVRTC LLM acceleration ops."""
+    op_names = (
+        "quant_act_g32_i8",
+        "w8a8_g32_dp4a_dense",
+        "w8a8_imma_dense",
+        "gqa_d256_sink_merge_bf16",
+        "qsa_gqa_d256_i8_prefill",
+        "mt8_butterfly_gqa_d256_int8",
+        "device_route_compact_256",
+    )
+    return {name: (resolve_comfy_kitchen_nvrtc_op(name, device=device) is not None) for name in op_names}
+
+
+def _gqa_causal_fp32_reference(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    start: int,
+    scale: float,
+) -> torch.Tensor:
+    """Exact FP32 causal GQA attention for ``q [M, H_q, D]`` against ``k, v [H_kv, S, D]``."""
+    m, h_q, _ = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    h_kv, s = int(k.shape[0]), int(k.shape[1])
+    if m == 0 or s == 0:
+        return torch.zeros_like(q)
+    gqa = h_q // h_kv
+    qf = q.float()
+    kf = k.float().repeat_interleave(gqa, dim=0)
+    vf = v.float().repeat_interleave(gqa, dim=0)
+    scores = torch.einsum("mhd,hsd->mhs", qf, kf) * scale
+    k_pos = torch.arange(s, device=q.device).unsqueeze(0)
+    q_pos = (int(start) + torch.arange(m, device=q.device)).unsqueeze(1)
+    scores = scores.masked_fill((k_pos > q_pos).unsqueeze(1), float("-inf"))
+    m_max = scores.amax(dim=-1, keepdim=True)
+    safe_m = torch.where(torch.isfinite(m_max), m_max, torch.zeros_like(m_max))
+    w = torch.where(torch.isfinite(scores), torch.exp(scores - safe_m), torch.zeros_like(scores))
+    denom = w.sum(dim=-1, keepdim=True)
+    p = torch.where(denom > 0.0, w / denom.clamp_min(1e-38), torch.zeros_like(w))
+    return torch.einsum("mhs,hsd->mhd", p, vf).to(dtype=q.dtype)
+
+
+def gqa_d256_int8_sink5_attention(
+    q: torch.Tensor,
+    k_sink: torch.Tensor,
+    v_sink: torch.Tensor,
+    k_i8: Optional[torch.Tensor] = None,
+    k_sc: Optional[torch.Tensor] = None,
+    v_i8: Optional[torch.Tensor] = None,
+    v_sc: Optional[torch.Tensor] = None,
+    *,
+    start: int = 0,
+    scale: Optional[float] = None,
+    use_kernels: bool = True,
+    counters: Optional[Any] = None,
+) -> torch.Tensor:
+    """Fused BF16/FP16 sink-prefix + INT8 tail GQA attention (``D == 256`` accelerated).
+
+    Supports both decode (``M == 1`` or ``M <= 8`` past sink prefix) and causal prefill
+    (``M > 1``) using ``comfy_kitchen``'s ``qsa_gqa_d256_i8_prefill`` (parallel ``q_grid``)
+    and ``gqa_d256_sink_merge_bf16`` (single-launch FP32 online LSE merge) when available
+    on CUDA, with an exact PyTorch fallback on CPU, non-256 ``head_dim``, or older wheels.
+
+    Shapes:
+      - ``q``: ``[M, H_q, D]`` (``bf16`` or ``fp16``)
+      - ``k_sink``, ``v_sink``: ``[H_kv, S_sink, D]`` (active BF16/FP16 sink keys, ``0 <= S_sink <= 32``)
+      - ``k_i8``, ``v_i8``: optional ``[H_kv, S_tail, D // 4]`` ``int32`` packed INT8 tail
+      - ``k_sc``, ``v_sc``: optional ``[H_kv, S_tail]`` ``float32`` per-token scales
+    """
+    m, h_q, d = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    h_kv, s_sink = int(k_sink.shape[0]), int(k_sink.shape[1])
+    s_tail = int(k_i8.shape[1]) if (k_i8 is not None and k_i8.numel() > 0) else 0
+    if m == 0 or (s_sink == 0 and s_tail == 0):
+        return torch.zeros_like(q)
+    eff_scale = (float(d) ** -0.5) if scale is None else float(scale)
+
+    can_cuda = (
+        bool(use_kernels)
+        and q.is_cuda
+        and d == 256
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and k_sink.dtype == q.dtype
+        and v_sink.dtype == q.dtype
+        and h_kv > 0
+        and (h_q % h_kv) == 0
+        and (h_q // h_kv) <= 8
+        and 0 <= s_sink <= 32
+    )
+
+    if can_cuda:
+        sink_merge_op = resolve_comfy_kitchen_nvrtc_op("gqa_d256_sink_merge_bf16", q.device)
+        prefill_i8_op = resolve_comfy_kitchen_nvrtc_op("qsa_gqa_d256_i8_prefill", q.device)
+        stage1_i8_fn = None
+        choose_splits_fn = None
+        try:
+            from comfy_kitchen.backends.nvrtc.mt8_butterfly_gqa_kernels import (  # type: ignore
+                choose_mt8_gqa_splits,
+                mt8_butterfly_gqa_d256_int8_stage1_cuda,
+            )
+
+            stage1_i8_fn = mt8_butterfly_gqa_d256_int8_stage1_cuda
+            choose_splits_fn = choose_mt8_gqa_splits
+        except Exception:
+            pass
+
+        if sink_merge_op is not None and (s_tail == 0 or prefill_i8_op is not None or stage1_i8_fn is not None):
+            # Case 1: All cached tokens fit inside the BF16 sink prefix (S_tail == 0).
+            if s_tail == 0:
+                if m == 1 and start >= s_sink - 1:
+                    out = sink_merge_op(q, k_sink, v_sink, None, None, None, scale=eff_scale)
+                    if counters is not None and hasattr(counters, "gqa_sink5_merge_calls"):
+                        counters.gqa_sink5_merge_calls += 1
+                    return out
+                return _gqa_causal_fp32_reference(q, k_sink, v_sink, start=start, scale=eff_scale)
+
+            assert k_i8 is not None and k_sc is not None and v_i8 is not None and v_sc is not None
+
+            def _run_post_sink(q_sub: torch.Tensor) -> torch.Tensor:
+                m_sub = int(q_sub.shape[0])
+                if s_sink == 0 and m_sub > 1 and prefill_i8_op is not None:
+                    out_sub = prefill_i8_op(
+                        q_sub, k_i8, k_sc, v_i8, v_sc, causal=True, scale=eff_scale
+                    )
+                    if counters is not None and hasattr(counters, "gqa_i8_prefill_calls"):
+                        counters.gqa_i8_prefill_calls += 1
+                    return out_sub
+                if m_sub > 1 and prefill_i8_op is not None:
+                    props = torch.cuda.get_device_properties(q_sub.device)
+                    mt = 4 if m_sub <= 4 else 8
+                    if choose_splits_fn is not None:
+                        n_splits = choose_splits_fn(
+                            s_tail,
+                            props.multi_processor_count,
+                            h_kv,
+                            high_occ=(mt != 8),
+                            m=m_sub,
+                            mt=mt,
+                            q_grid=(m_sub > mt),
+                        )
+                    else:
+                        n_splits = min(8, max(1, (s_tail + 63) // 64))
+                    part_o = torch.empty((m_sub, h_q, n_splits, 256), dtype=torch.float32, device=q_sub.device)
+                    part_m = torch.empty((m_sub, h_q, n_splits), dtype=torch.float32, device=q_sub.device)
+                    part_l = torch.empty((m_sub, h_q, n_splits), dtype=torch.float32, device=q_sub.device)
+                    prefill_i8_op(
+                        q_sub,
+                        k_i8,
+                        k_sc,
+                        v_i8,
+                        v_sc,
+                        causal=True,
+                        n_splits=n_splits,
+                        scale=eff_scale,
+                        workspace=(part_o, part_m, part_l),
+                    )
+                    if counters is not None and hasattr(counters, "gqa_i8_prefill_calls"):
+                        counters.gqa_i8_prefill_calls += 1
+                    out_sub = sink_merge_op(
+                        q_sub, k_sink, v_sink, part_o, part_m, part_l, scale=eff_scale
+                    )
+                    if counters is not None and hasattr(counters, "gqa_sink5_merge_calls"):
+                        counters.gqa_sink5_merge_calls += 1
+                    return out_sub
+
+                # Decode (m_sub == 1) or fallback when only stage1_i8_fn is available
+                if stage1_i8_fn is not None:
+                    part_o, part_m, part_l = stage1_i8_fn(
+                        q_sub, k_i8, k_sc, v_i8, v_sc, causal=(m_sub > 1), scale=eff_scale
+                    )
+                else:
+                    assert prefill_i8_op is not None
+                    props = torch.cuda.get_device_properties(q_sub.device)
+                    n_splits = min(
+                        max(8, (props.multi_processor_count + h_kv - 1) // h_kv),
+                        max(1, (s_tail + 63) // 64),
+                    )
+                    part_o = torch.empty((m_sub, h_q, n_splits, 256), dtype=torch.float32, device=q_sub.device)
+                    part_m = torch.empty((m_sub, h_q, n_splits), dtype=torch.float32, device=q_sub.device)
+                    part_l = torch.empty((m_sub, h_q, n_splits), dtype=torch.float32, device=q_sub.device)
+                    prefill_i8_op(
+                        q_sub,
+                        k_i8,
+                        k_sc,
+                        v_i8,
+                        v_sc,
+                        causal=(m_sub > 1),
+                        n_splits=n_splits,
+                        scale=eff_scale,
+                        workspace=(part_o, part_m, part_l),
+                    )
+                out_sub = sink_merge_op(
+                    q_sub, k_sink, v_sink, part_o, part_m, part_l, scale=eff_scale
+                )
+                if counters is not None and hasattr(counters, "gqa_sink5_merge_calls"):
+                    counters.gqa_sink5_merge_calls += 1
+                return out_sub
+
+            # Case 2: All queries are past the sink prefix (decode, speculative verify, continuation prefill).
+            if start >= s_sink:
+                return _run_post_sink(q)
+
+            # Case 3: Query span straddles the sink prefix (e.g. prompt prefill from start == 0).
+            n_early = min(m, s_sink - start)
+            out_early = _gqa_causal_fp32_reference(
+                q[:n_early], k_sink, v_sink, start=start, scale=eff_scale
+            )
+            if n_early >= m:
+                return out_early
+            out_post = _run_post_sink(q[n_early:])
+            return torch.cat([out_early, out_post], dim=0)
+
+    # Exact PyTorch fallback (CPU, non-256 head_dim, or older comfy-kitchen wheel)
+    if s_tail > 0 and k_i8 is not None and k_sc is not None and v_i8 is not None and v_sc is not None:
+        k_tail_deq = dequantize_kv_int8_butterfly(k_i8, k_sc, out_dtype=torch.float32)
+        v_tail_deq = dequantize_kv_int8_butterfly(v_i8, v_sc, out_dtype=torch.float32)
+        if s_sink > 0:
+            k_full = torch.cat([k_sink.float(), k_tail_deq], dim=1)
+            v_full = torch.cat([v_sink.float(), v_tail_deq], dim=1)
+        else:
+            k_full = k_tail_deq
+            v_full = v_tail_deq
+    else:
+        k_full = k_sink.float()
+        v_full = v_sink.float()
+    return _gqa_causal_fp32_reference(q, k_full, v_full, start=start, scale=eff_scale)
+
+
 def resolve_moe_dispatch(
     m_tokens: int,
     *,
@@ -1395,6 +1661,7 @@ class LlmBridgeControls:
     """
 
     lm_head_mode: str = "auto"
+    kv_cache_mode: str = KV_CACHE_MODE_BF16
     kv_clamp_finite_fp16: bool = True
     kv_clamp_max: float = FP16_FINITE_MAX
     moe_decode_precision: str = "w4a16"
@@ -1414,6 +1681,13 @@ class LlmBridgeControls:
         ):
             raise ValueError(
                 f"Unsupported lm_head_mode: {self.lm_head_mode!r}; expected one of {ALLOWED_LM_HEAD_MODES}"
+            )
+        if (
+            not isinstance(self.kv_cache_mode, str)
+            or self.kv_cache_mode.strip().lower() not in ALLOWED_KV_CACHE_MODES
+        ):
+            raise ValueError(
+                f"Unsupported kv_cache_mode: {self.kv_cache_mode!r}; expected one of {ALLOWED_KV_CACHE_MODES}"
             )
         if (
             not isinstance(self.moe_decode_precision, str)

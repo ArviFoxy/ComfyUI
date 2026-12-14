@@ -106,6 +106,8 @@ class Qwen4Config:
     transformer_type: str = "qwen4"
     rope_dims: list = None
     rope_scale: float = None
+    # Optional KV cache storage mode ("bf16" default, "int8_sink5" opt-in)
+    kv_cache_mode: str = "bf16"
 
 
 def qwen4_detect(state_dict: dict, prefix: str = "") -> dict:
@@ -726,11 +728,18 @@ class Qwen4GatedDeltaNet(nn.Module):
 
 @dataclass
 class QSAKVCache(FixedKVCache):
-    """FixedKVCache extended with QSA raw indexer keys, pooled keys, and 3D M-RoPE positions."""
+    """FixedKVCache extended with QSA raw indexer keys, pooled keys, 3D M-RoPE positions,
+    and optional ``int8_sink5`` compressed KV storage (5 BF16 sink keys + INT8 tail)."""
     k_raw: Optional[torch.Tensor] = None
     k_pool: Optional[torch.Tensor] = None
     pos_raw: Optional[torch.Tensor] = None
     compress_ratio: int = 0
+    kv_cache_mode: str = "bf16"
+    sink_len: int = 0
+    k_i8: Optional[torch.Tensor] = None
+    k_sc: Optional[torch.Tensor] = None
+    v_i8: Optional[torch.Tensor] = None
+    v_sc: Optional[torch.Tensor] = None
 
     def state_tensors(self):
         out = super().state_tensors()
@@ -738,7 +747,64 @@ class QSAKVCache(FixedKVCache):
             out["k_raw"] = (self, "k_raw")
             out["k_pool"] = (self, "k_pool")
             out["pos_raw"] = (self, "pos_raw")
+        if self.k_i8 is not None:
+            out["k_i8"] = (self, "k_i8")
+            out["k_sc"] = (self, "k_sc")
+            out["v_i8"] = (self, "v_i8")
+            out["v_sc"] = (self, "v_sc")
         return out
+
+    def append_int8_sink5(self, xk: torch.Tensor, xv: torch.Tensor) -> tuple[int, int]:
+        """Write ``xk, xv [B, H_kv, S, D]`` into the BF16 sink prefix (pos < sink_len)
+        and symmetric INT8 tail (pos >= sink_len). Returns ``(active_sink, active_tail)``."""
+        from comfy.llm_streaming_controls import quantize_kv_int8_butterfly
+
+        start = self.index
+        seq = int(xk.shape[2])
+        total_len = start + seq
+        sink_cap = self.sink_len
+
+        s0 = start
+        s1 = min(total_len, sink_cap)
+        if s0 < s1:
+            cnt = s1 - s0
+            self.key[:, :, s0:s1] = xk[:, :, :cnt].to(self.key.dtype)
+            self.value[:, :, s0:s1] = xv[:, :, :cnt].to(self.value.dtype)
+
+        t_src = max(0, sink_cap - start)
+        if t_src < seq:
+            assert self.k_i8 is not None and self.k_sc is not None
+            assert self.v_i8 is not None and self.v_sc is not None
+            t_dst0 = max(0, start - sink_cap)
+            t_dst1 = total_len - sink_cap
+            ki8, ksc = quantize_kv_int8_butterfly(xk[:, :, t_src:])
+            vi8, vsc = quantize_kv_int8_butterfly(xv[:, :, t_src:])
+            self.k_i8[:, :, t_dst0:t_dst1] = ki8
+            self.k_sc[:, :, t_dst0:t_dst1] = ksc
+            self.v_i8[:, :, t_dst0:t_dst1] = vi8
+            self.v_sc[:, :, t_dst0:t_dst1] = vsc
+
+        active_sink = min(total_len, sink_cap)
+        active_tail = max(0, total_len - sink_cap)
+        return active_sink, active_tail
+
+    def materialize_kv(self, total_len: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reconstruct ``[B, H_kv, total_len, D]`` K/V tensors (exact BF16 sink + dequantized INT8 tail)."""
+        if self.kv_cache_mode != "int8_sink5":
+            return self.key[:, :, :total_len], self.value[:, :, :total_len]
+        from comfy.llm_streaming_controls import dequantize_kv_int8_butterfly
+
+        active_sink = min(total_len, self.sink_len)
+        active_tail = max(0, total_len - self.sink_len)
+        k_s = self.key[:, :, :active_sink].to(dtype=dtype)
+        v_s = self.value[:, :, :active_sink].to(dtype=dtype)
+        if active_tail == 0 or self.k_i8 is None or self.k_sc is None or self.v_i8 is None or self.v_sc is None:
+            return k_s, v_s
+        k_t = dequantize_kv_int8_butterfly(self.k_i8[:, :, :active_tail], self.k_sc[:, :, :active_tail], out_dtype=dtype)
+        v_t = dequantize_kv_int8_butterfly(self.v_i8[:, :, :active_tail], self.v_sc[:, :, :active_tail], out_dtype=dtype)
+        if active_sink == 0:
+            return k_t, v_t
+        return torch.cat([k_s, k_t], dim=2), torch.cat([v_s, v_t], dim=2)
 
     @classmethod
     def create(
@@ -753,17 +819,53 @@ class QSAKVCache(FixedKVCache):
         dtype,
         shared,
         storage_device=None,
+        kv_cache_mode: str = "bf16",
+        sink_len: int = 5,
     ):
+        from comfy.llm_streaming_controls import ALLOWED_KV_CACHE_MODES
+
+        mode = str(kv_cache_mode).strip().lower()
+        if mode not in ALLOWED_KV_CACHE_MODES:
+            raise ValueError(f"Unsupported kv_cache_mode={kv_cache_mode!r}; expected one of {ALLOWED_KV_CACHE_MODES}")
         sdev = device if storage_device is None else storage_device
-        key = torch.zeros((batch, kv_heads, capacity, head_dim), device=sdev, dtype=dtype)
-        value = torch.zeros_like(key)
+        if mode == "int8_sink5":
+            if head_dim % 4 != 0:
+                raise ValueError(f"int8_sink5 KV cache requires head_dim % 4 == 0, got head_dim={head_dim}")
+            eff_sink = min(max(0, int(sink_len)), capacity)
+            tail_cap = max(0, capacity - eff_sink)
+            key = torch.zeros((batch, kv_heads, eff_sink, head_dim), device=sdev, dtype=dtype)
+            value = torch.zeros_like(key)
+            k_i8 = torch.zeros((batch, kv_heads, tail_cap, head_dim // 4), device=sdev, dtype=torch.int32)
+            k_sc = torch.zeros((batch, kv_heads, tail_cap), device=sdev, dtype=torch.float32)
+            v_i8 = torch.zeros((batch, kv_heads, tail_cap, head_dim // 4), device=sdev, dtype=torch.int32)
+            v_sc = torch.zeros((batch, kv_heads, tail_cap), device=sdev, dtype=torch.float32)
+        else:
+            eff_sink = 0
+            key = torch.zeros((batch, kv_heads, capacity, head_dim), device=sdev, dtype=dtype)
+            value = torch.zeros_like(key)
+            k_i8 = k_sc = v_i8 = v_sc = None
         if indexer_head_dim > 0 and compress_ratio > 1:
             k_raw = torch.zeros((batch, capacity, indexer_head_dim), device=sdev, dtype=dtype)
             k_pool = torch.zeros((batch, max(1, capacity // compress_ratio), indexer_head_dim), device=sdev, dtype=dtype)
             pos_raw = torch.zeros((3, capacity), device=sdev, dtype=torch.long)
         else:
             k_raw = k_pool = pos_raw = None
-        return cls(key, value, 0, *shared, k_raw=k_raw, k_pool=k_pool, pos_raw=pos_raw, compress_ratio=compress_ratio)
+        return cls(
+            key,
+            value,
+            0,
+            *shared,
+            k_raw=k_raw,
+            k_pool=k_pool,
+            pos_raw=pos_raw,
+            compress_ratio=compress_ratio,
+            kv_cache_mode=mode,
+            sink_len=eff_sink,
+            k_i8=k_i8,
+            k_sc=k_sc,
+            v_i8=v_i8,
+            v_sc=v_sc,
+        )
 
 
 class QSAIndexer(nn.Module):
@@ -797,6 +899,7 @@ class Qwen4Attention(nn.Module):
         self.mrope_section = config.mrope_section
         self.compress_ratio = config.indexer_compress_ratio
         self.indexer_budget = config.indexer_budget
+        self.kv_cache_mode = str(getattr(config, "kv_cache_mode", "bf16")).strip().lower()
 
         # Interleaved [Q | gate] per head
         self.q_proj = ops.Linear(config.hidden_size, self.inner_size * 2, bias=config.qkv_bias, device=device, dtype=dtype)
@@ -814,10 +917,11 @@ class Qwen4Attention(nn.Module):
         else:
             self.indexer = None
 
-    def init_kv_cache(self, batch, capacity, device, dtype, shared, storage_device=None):
+    def init_kv_cache(self, batch, capacity, device, dtype, shared, storage_device=None, kv_cache_mode=None):
         if QSAKVCache not in shared:
             shared[QSAKVCache] = QSAKVCache.shared(batch, device)
         idx_dim = self.indexer.head_dim if self.indexer is not None else 0
+        eff_mode = self.kv_cache_mode if kv_cache_mode is None else kv_cache_mode
         return QSAKVCache.create(
             batch,
             self.num_kv_heads,
@@ -829,6 +933,7 @@ class Qwen4Attention(nn.Module):
             dtype,
             shared[QSAKVCache],
             storage_device=storage_device,
+            kv_cache_mode=eff_mode,
         )
 
     def _compute_pool_freqs(self, pool_pos: torch.Tensor, device):
@@ -865,6 +970,7 @@ class Qwen4Attention(nn.Module):
         optimized_attention=None,
         past_key_value: Optional[QSAKVCache] = None,
         position_ids: Optional[torch.Tensor] = None,
+        has_padding_mask: bool = False,
     ):
         batch_size, seq_length, _ = x.shape
 
@@ -889,7 +995,17 @@ class Qwen4Attention(nn.Module):
 
         start = past_key_value.index if past_key_value is not None else 0
         total_len = start + seq_length
-        if past_key_value is not None:
+        is_int8_sink5 = (
+            past_key_value is not None
+            and getattr(past_key_value, "kv_cache_mode", "bf16") == "int8_sink5"
+        )
+        active_sink = 0
+        active_tail = 0
+        if is_int8_sink5:
+            assert past_key_value is not None
+            active_sink, active_tail = past_key_value.append_int8_sink5(xk, xv)
+            full_k = full_v = None
+        elif past_key_value is not None:
             full_k, full_v = past_key_value.append(xk, xv)
         else:
             full_k, full_v = xk, xv
@@ -943,8 +1059,49 @@ class Qwen4Attention(nn.Module):
         # Exact dense fast path when QSA is off or every causally visible pool fits in budget.
         k_top = (self.indexer_budget // self.compress_ratio) if use_qsa else 0
         if not use_qsa or n_pools <= k_top:
-            output = self._run_attention(xq, full_k, full_v, attention_mask, optimized_attention)
+            if is_int8_sink5 and not has_padding_mask:
+                from comfy.llm_streaming_controls import gqa_d256_int8_sink5_attention
+
+                assert past_key_value is not None
+                counters = getattr(self, "_exec_counters", None)
+                scale = self.head_dim ** -0.5
+                outs = []
+                for b in range(batch_size):
+                    q_b = xq[b].transpose(0, 1).contiguous()
+                    ks_b = past_key_value.key[b, :, :active_sink]
+                    vs_b = past_key_value.value[b, :, :active_sink]
+                    if active_tail > 0:
+                        assert past_key_value.k_i8 is not None and past_key_value.k_sc is not None
+                        assert past_key_value.v_i8 is not None and past_key_value.v_sc is not None
+                        ki_b = past_key_value.k_i8[b, :, :active_tail]
+                        ksc_b = past_key_value.k_sc[b, :, :active_tail]
+                        vi_b = past_key_value.v_i8[b, :, :active_tail]
+                        vsc_b = past_key_value.v_sc[b, :, :active_tail]
+                    else:
+                        ki_b = ksc_b = vi_b = vsc_b = None
+                    o_b = gqa_d256_int8_sink5_attention(
+                        q_b,
+                        ks_b,
+                        vs_b,
+                        ki_b,
+                        ksc_b,
+                        vi_b,
+                        vsc_b,
+                        start=start,
+                        scale=scale,
+                        counters=counters,
+                    )
+                    outs.append(o_b.reshape(seq_length, self.inner_size))
+                output = outs[0].unsqueeze(0) if batch_size == 1 else torch.stack(outs, dim=0)
+            else:
+                if is_int8_sink5:
+                    assert past_key_value is not None
+                    full_k, full_v = past_key_value.materialize_kv(total_len, xq.dtype)
+                output = self._run_attention(xq, full_k, full_v, attention_mask, optimized_attention)
         else:
+            if is_int8_sink5:
+                assert past_key_value is not None
+                full_k, full_v = past_key_value.materialize_kv(total_len, xq.dtype)
             R = self.compress_ratio
             idx_dim = self.indexer.head_dim
             idx_heads = self.indexer.num_heads
@@ -1051,17 +1208,213 @@ class Qwen4SparseMoe(nn.Module):
         self.experts = Qwen4Experts(config, device=device, dtype=dtype, ops=ops)
         self.shared_expert = MLP(config, device=device, dtype=dtype, ops=ops, intermediate_size=config.shared_expert_intermediate_size)
         self.shared_expert_gate = ops.Linear(config.hidden_size, 1, bias=False, device=device, dtype=dtype)
+        self._tier_slot_cache: Optional[tuple[str, int, torch.Tensor, int]] = None
+
+    def _get_device_tier_slot(self, device: torch.device) -> tuple[torch.Tensor, int]:
+        dyn_bank = getattr(self.experts.gate_up_proj, "dyn_bank", None)
+        bank_id = id(dyn_bank) if dyn_bank is not None else 0
+        dev_key = str(device)
+        cached = self._tier_slot_cache
+        if cached is not None and cached[0] == dev_key and cached[1] == bank_id:
+            return cached[2], cached[3]
+        if dyn_bank is not None and dyn_bank.num_experts == 256:
+            n_w4 = int(dyn_bank.num_w4_experts)
+            tier_slot = torch.zeros((256,), dtype=torch.int32)
+            for loc, eid in enumerate(dyn_bank.w4_expert_ids.tolist()):
+                tier_slot[int(eid)] = loc
+            for loc, eid in enumerate(dyn_bank.st16_expert_ids.tolist()):
+                tier_slot[int(eid)] = n_w4 + loc
+            tier_slot = tier_slot.to(device=device)
+        else:
+            n_w4 = 256
+            tier_slot = torch.arange(256, dtype=torch.int32, device=device)
+        self._tier_slot_cache = (dev_key, bank_id, tier_slot, n_w4)
+        return tier_slot, n_w4
+
+    def _forward_routed_device_compact(
+        self,
+        flat: torch.Tensor,
+        router_logits: torch.Tensor,
+        route_op: Any,
+        counters: Optional[Any],
+    ) -> torch.Tensor:
+        from comfy.llm_streaming_controls import resolve_comfy_kitchen_nvrtc_op
+
+        m, hidden = int(flat.shape[0]), int(flat.shape[1])
+        if m == 0:
+            return torch.empty_like(flat)
+
+        topk_vals, topk_idx = torch.topk(router_logits, k=8, dim=-1)
+        topk_idx_i32 = topk_idx.to(torch.int32)
+        tier_slot, n_w4 = self._get_device_tier_slot(flat.device)
+        cap_w4 = min(n_w4, m * 8)
+        cap_st = min(256 - n_w4, m * 8)
+
+        topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx = route_op(
+            topk_vals.contiguous(),
+            topk_idx_i32.contiguous(),
+            tier_slot,
+            n_w4,
+            cap_w4,
+            cap_st,
+        )
+        if counters is not None and hasattr(counters, "device_route_compact_calls"):
+            counters.device_route_compact_calls += 1
+
+        gu_proj = self.experts.gate_up_proj
+        dn_proj = self.experts.down_proj
+        gu_dyn = getattr(gu_proj, "dyn_bank", None)
+        dn_dyn = getattr(dn_proj, "dyn_bank", None)
+        flat_row_idx = tok_row_idx.reshape(-1).clamp_min(0).long()
+
+        # Fast path 1: Zero-sync grouped Dyn 2-tier CUDA MoE (CUDA Graph safe).
+        if (
+            flat.is_cuda
+            and gu_dyn is not None
+            and dn_dyn is not None
+            and gu_proj.bias is None
+            and dn_proj.bias is None
+            and gu_dyn.num_w4_experts == dn_dyn.num_w4_experts
+            and (hidden % 256) == 0
+            and ((gu_dyn.out_features // 2) % 256) == 0
+            and (gu_dyn.out_features % 16) == 0
+            and (hidden % 16) == 0
+        ):
+            grouped_op = resolve_comfy_kitchen_nvrtc_op("dyn2tier_moe_grouped_dp4a_ws", flat.device)
+            swiglu_op = resolve_comfy_kitchen_nvrtc_op("swiglu_quant_k128_grouped_i8", flat.device)
+            if grouped_op is not None and swiglu_op is not None:
+                dev = flat.device
+                gu_out_dim = gu_dyn.out_features
+                mid_dim = gu_out_dim // 2
+
+                def _bank_tensors(bank, n_out: int, k_in: int):
+                    w4_q = (
+                        bank.w4_qdata.to(device=dev)
+                        if bank.w4_qdata is not None
+                        else torch.empty((0, n_out, k_in // 2), dtype=torch.uint8, device=dev)
+                    )
+                    w4_bs = (
+                        bank.w4_block_scale.to(device=dev)
+                        if bank.w4_block_scale is not None
+                        else torch.empty((0, n_out, k_in // 16), dtype=torch.float8_e4m3fn, device=dev)
+                    )
+                    w4_gs = (
+                        bank.w4_global_scale.to(device=dev)
+                        if bank.w4_global_scale is not None
+                        else torch.empty((0,), dtype=torch.float32, device=dev)
+                    )
+                    st16 = (
+                        bank.st16_tiles.to(device=dev)
+                        if bank.st16_tiles is not None
+                        else torch.empty((0, n_out // 16, max(1, k_in // 256), 328), dtype=torch.int32, device=dev)
+                    )
+                    return w4_q, w4_bs, w4_gs, st16
+
+                gu_w4_q, gu_w4_bs, gu_w4_gs, gu_st16 = _bank_tensors(gu_dyn, gu_out_dim, hidden)
+                dn_w4_q, dn_w4_bs, dn_w4_gs, dn_st16 = _bank_tensors(dn_dyn, hidden, mid_dim)
+                out_dt = torch.bfloat16 if flat.dtype == torch.bfloat16 else torch.float32
+                x_gathered = flat.index_select(0, gather_tok_idx.long()).contiguous()
+                gu_out = grouped_op(
+                    x_gathered,
+                    expert_offsets,
+                    gu_w4_q,
+                    gu_w4_bs,
+                    gu_w4_gs,
+                    gu_st16,
+                    cap_w4,
+                    expert_ids=expert_ids,
+                    out_dtype=out_dt,
+                )
+                mid_i8, mid_sc = swiglu_op(gu_out, expert_offsets, k_w4=cap_w4)
+                dn_out = grouped_op(
+                    x_gathered,
+                    expert_offsets,
+                    dn_w4_q,
+                    dn_w4_bs,
+                    dn_w4_gs,
+                    dn_st16,
+                    cap_w4,
+                    expert_ids=expert_ids,
+                    x_i8x4=mid_i8,
+                    x_sc=mid_sc,
+                    out_dtype=out_dt,
+                )
+                out_per_slot = dn_out.index_select(0, flat_row_idx).view(m, 8, hidden)
+                return (out_per_slot.float() * topk_weights.unsqueeze(-1)).sum(dim=1).to(flat.dtype)
+
+        with gu_proj.bank_resident(flat) as gu_bank, dn_proj.bank_resident(flat) as dn_bank:
+            w_gu, b_gu = gu_bank._resident_bank
+            w_dn, b_dn = dn_bank._resident_bank
+
+            # Fast path 2: Zero-sync dense 3D gather + bmm (zero .item()/.tolist(), CUDA Graph safe).
+            if (
+                isinstance(w_gu, torch.Tensor)
+                and isinstance(w_dn, torch.Tensor)
+                and not isinstance(w_gu, comfy.ops.QuantizedTensor)
+                and not isinstance(w_dn, comfy.ops.QuantizedTensor)
+                and w_gu.ndim == 3
+                and w_dn.ndim == 3
+                and b_gu is None
+                and b_dn is None
+                and (m * 8 * int(w_gu.shape[1]) * int(w_gu.shape[2])) <= 64 * 1024 * 1024
+            ):
+                row_eid = torch.empty_like(flat_row_idx)
+                row_eid.scatter_(0, flat_row_idx, topk_idx.reshape(-1))
+                x_gathered = flat.index_select(0, gather_tok_idx.long())
+                w_gu_sel = w_gu.index_select(0, row_eid)
+                gu = torch.bmm(w_gu_sel, x_gathered.unsqueeze(-1)).squeeze(-1)
+                act = comfy.ops._swiglu_eager(gu)
+                w_dn_sel = w_dn.index_select(0, row_eid)
+                dn = torch.bmm(w_dn_sel, act.unsqueeze(-1)).squeeze(-1)
+                out_per_slot = dn.index_select(0, flat_row_idx).view(m, 8, hidden)
+                return (out_per_slot.float() * topk_weights.unsqueeze(-1)).sum(dim=1).to(flat.dtype)
+
+            # General compacted path over active experts using device_route_compact_256 outputs.
+            x_gathered = flat.index_select(0, gather_tok_idx.long())
+            out_rows = torch.empty_like(x_gathered)
+            offsets_list = expert_offsets.tolist()
+            eids_list = expert_ids.tolist()
+            w4_global = gu_dyn.w4_expert_ids.tolist() if gu_dyn is not None else None
+            st_global = gu_dyn.st16_expert_ids.tolist() if gu_dyn is not None else None
+            total_slots = cap_w4 + cap_st
+            for b in range(total_slots):
+                r0 = offsets_list[b]
+                r1 = offsets_list[b + 1]
+                if r1 <= r0:
+                    continue
+                loc_id = eids_list[b]
+                if gu_dyn is not None:
+                    assert w4_global is not None and st_global is not None
+                    g_eid = int(w4_global[loc_id]) if b < cap_w4 else int(st_global[loc_id])
+                else:
+                    g_eid = int(loc_id)
+                gated = comfy.ops._swiglu_eager(gu_bank.expert_linear(x_gathered[r0:r1], g_eid))
+                out_rows[r0:r1] = dn_bank.expert_linear(gated, g_eid).to(out_rows.dtype)
+            out_per_slot = out_rows.index_select(0, flat_row_idx).view(m, 8, hidden)
+            return (out_per_slot.float() * topk_weights.unsqueeze(-1)).sum(dim=1).to(flat.dtype)
 
     def forward(self, x: torch.Tensor, norm=None) -> torch.Tensor:
+        from comfy.llm_streaming_controls import resolve_comfy_kitchen_nvrtc_op
+
         batch, seq_len, hidden = x.shape
         flat = x.reshape(-1, hidden)
         router_logits = self.gate(flat).float()
-        probs = F.softmax(router_logits, dim=-1)
-        topk_weight, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
-        topk_weight = (topk_weight / topk_weight.sum(dim=-1, keepdim=True)).to(flat.dtype)
-        routed = self.experts(flat, topk_idx, topk_weight).view(batch, seq_len, hidden)
-        shared = torch.sigmoid(self.shared_expert_gate(x).float()).to(x.dtype) * self.shared_expert(x, norm=None)
         counters = getattr(self, "_exec_counters", None)
+        route_op = (
+            resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", flat.device)
+            if (self.num_experts == 256 and self.top_k == 8)
+            else None
+        )
+        if route_op is not None:
+            routed = self._forward_routed_device_compact(flat, router_logits, route_op, counters).view(
+                batch, seq_len, hidden
+            )
+        else:
+            probs = F.softmax(router_logits, dim=-1)
+            topk_weight, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
+            topk_weight = (topk_weight / topk_weight.sum(dim=-1, keepdim=True)).to(flat.dtype)
+            routed = self.experts(flat, topk_idx, topk_weight).view(batch, seq_len, hidden)
+        shared = torch.sigmoid(self.shared_expert_gate(x).float()).to(x.dtype) * self.shared_expert(x, norm=None)
         if counters is not None:
             counters.moe_layers_executed += 1
             if getattr(self.experts.gate_up_proj, "dyn_bank", None) is not None:
@@ -1327,6 +1680,7 @@ class Qwen4TransformerBlock(nn.Module):
         position_ids: Optional[torch.Tensor] = None,
         input_ids: Optional[torch.Tensor] = None,
         ple_state: Optional[PLEState] = None,
+        has_padding_mask: bool = False,
     ):
         if self.ple is not None and input_ids is not None:
             x = self.ple(x, input_ids, ple_state=ple_state)
@@ -1342,6 +1696,7 @@ class Qwen4TransformerBlock(nn.Module):
                 optimized_attention=optimized_attention,
                 past_key_value=past_key_value,
                 position_ids=position_ids,
+                has_padding_mask=has_padding_mask,
             )
         x = self.attn_hyper_connection.post_combine(x, h, attn_inject)
 
@@ -1417,6 +1772,7 @@ class Qwen4Transformer(nn.Module):
             position_ids = torch.arange(past_len, past_len + seq_len, device=h_emb.device).unsqueeze(0)
         freqs_cis = self.compute_freqs_cis(position_ids, h_emb.device)
 
+        has_padding_mask = attention_mask is not None
         mask = None
         if attention_mask is not None:
             mask = 1.0 - attention_mask.to(h_emb.dtype).reshape(
@@ -1503,6 +1859,7 @@ class Qwen4Transformer(nn.Module):
                         position_ids=position_ids,
                         input_ids=input_ids,
                         ple_state=layer_ple,
+                        has_padding_mask=has_padding_mask,
                     )
                 res_hc = out_hc
                 if next_key_values:
@@ -1680,8 +2037,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             raise ValueError(f"The saved cache holds {capacity} tokens but this generation needs {needed}")
         return capacity
 
-    def init_kv_cache(self, batch: int, max_cache_len: int, device, execution_dtype):
+    def init_kv_cache(self, batch: int, max_cache_len: int, device, execution_dtype, kv_cache_mode: Optional[str] = None):
         cfg = self.model.config
+        eff_kv_mode = cfg.kv_cache_mode if kv_cache_mode is None else kv_cache_mode
         past_key_values = []
         shared = {}
         for i in range(cfg.num_hidden_layers):
@@ -1701,7 +2059,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             else:
                 past_key_values.append(
                     self.model.layers[i].self_attn.init_kv_cache(
-                        batch, max_cache_len, device, execution_dtype, shared, storage_device="meta"
+                        batch,
+                        max_cache_len,
+                        device,
+                        execution_dtype,
+                        shared,
+                        storage_device="meta",
+                        kv_cache_mode=eff_kv_mode,
                     )
                 )
 
@@ -1717,11 +2081,19 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
 
         return KVCacheModel(past_key_values, extra)
 
-    def create_cache(self, batch_size: int = 1, max_seq_len: int = 256, device=None, dtype=None):
+    def create_cache(
+        self,
+        batch_size: int = 1,
+        max_seq_len: int = 256,
+        device=None,
+        dtype=None,
+        kv_cache_mode: Optional[str] = None,
+    ):
         """Create materialized in-memory KV + PLE caches for direct step-by-step forward_logits execution."""
         device = device if device is not None else self.model.embed_tokens.weight.device
         dtype = dtype if dtype is not None else self.dtype
         cfg = self.model.config
+        eff_kv_mode = cfg.kv_cache_mode if kv_cache_mode is None else kv_cache_mode
         past_key_values = []
         shared = {}
         for i in range(cfg.num_hidden_layers):
@@ -1741,7 +2113,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             else:
                 past_key_values.append(
                     self.model.layers[i].self_attn.init_kv_cache(
-                        batch_size, max_seq_len, device, dtype, shared, storage_device=device
+                        batch_size,
+                        max_seq_len,
+                        device,
+                        dtype,
+                        shared,
+                        storage_device=device,
+                        kv_cache_mode=eff_kv_mode,
                     )
                 )
         ple_state = None
@@ -2259,6 +2637,11 @@ class Qwen4ExecutionCounters:
     dense_lm_head_calls: int = 0
     tokens_processed: int = 0
     nvfp4_boundary_conversions: int = 0
+    w8a8_g32_calls: int = 0
+    w8a8_imma_prefill_calls: int = 0
+    gqa_sink5_merge_calls: int = 0
+    gqa_i8_prefill_calls: int = 0
+    device_route_compact_calls: int = 0
 
     def reset(self) -> None:
         self.forward_calls = 0
@@ -2271,6 +2654,11 @@ class Qwen4ExecutionCounters:
         self.dense_lm_head_calls = 0
         self.tokens_processed = 0
         self.nvfp4_boundary_conversions = 0
+        self.w8a8_g32_calls = 0
+        self.w8a8_imma_prefill_calls = 0
+        self.gqa_sink5_merge_calls = 0
+        self.gqa_i8_prefill_calls = 0
+        self.device_route_compact_calls = 0
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -2284,6 +2672,11 @@ class Qwen4ExecutionCounters:
             "dense_lm_head_calls": self.dense_lm_head_calls,
             "tokens_processed": self.tokens_processed,
             "nvfp4_boundary_conversions": self.nvfp4_boundary_conversions,
+            "w8a8_g32_calls": self.w8a8_g32_calls,
+            "w8a8_imma_prefill_calls": self.w8a8_imma_prefill_calls,
+            "gqa_sink5_merge_calls": self.gqa_sink5_merge_calls,
+            "gqa_i8_prefill_calls": self.gqa_i8_prefill_calls,
+            "device_route_compact_calls": self.device_route_compact_calls,
         }
 
 
@@ -2306,6 +2699,14 @@ def attach_qwen4_execution_counters(model: Any) -> Qwen4ExecutionCounters:
         mlp = getattr(layer, "mlp", None)
         if isinstance(mlp, Qwen4SparseMoe):
             mlp._exec_counters = counters
+        attn = getattr(layer, "self_attn", None)
+        if isinstance(attn, Qwen4Attention):
+            attn._exec_counters = counters
+    if hasattr(transformer, "modules"):
+        for mod in transformer.modules():
+            adp = getattr(mod, "_dp4a_adapter", None)
+            if isinstance(adp, comfy.ops.Dp4aInt8LinearAdapter):
+                adp._exec_counters = counters
     return counters
 
 
@@ -2401,6 +2802,27 @@ class Qwen4ExecutionAdapter:
         self.counters.nvfp4_boundary_conversions += converted
         return converted
 
+    def enable_dp4a_int8_adapters(self) -> int:
+        """Attach :class:`Dp4aInt8LinearAdapter` to any INT8 linear layers (Group-32 or per-channel)."""
+        attached = 0
+        for mod in self.model.model.modules():
+            if getattr(mod, "_dp4a_adapter", None) is not None:
+                mod._dp4a_adapter._exec_counters = self.counters
+                attached += 1
+                continue
+            w = getattr(mod, "weight", None)
+            if (
+                isinstance(w, comfy.ops.QuantizedTensor)
+                and getattr(mod, "quant_format", None) == "int8_tensorwise"
+                and w._qdata.ndim == 2
+                and w._qdata.dtype == torch.int8
+            ):
+                adp = comfy.ops.Dp4aInt8LinearAdapter.from_quantized_linear(mod)
+                adp._exec_counters = self.counters
+                mod._dp4a_adapter = adp
+                attached += 1
+        return attached
+
     def stream_generate_tokens(
         self,
         prompt_ids: list[int],
@@ -2411,13 +2833,19 @@ class Qwen4ExecutionAdapter:
         max_seq_len: Optional[int] = None,
         device: Optional[torch.device] = None,
         cancel_event: Optional[Any] = None,
+        kv_cache_mode: Optional[str] = None,
     ) -> dict[str, Any]:
         """Run real Qwen4 prefill + decode through :class:`LlmStreamingSession` with live operator counters."""
         from comfy.llm_streaming_controls import LlmStreamingSession, SamplingConfig
 
         dev = device if device is not None else self.model.model.embed_tokens.weight.device
         seq_cap = max_seq_len or (len(prompt_ids) + max_new_tokens + 16)
-        cache = self.model.create_cache(batch_size=1, max_seq_len=seq_cap, device=dev)
+        cache = self.model.create_cache(
+            batch_size=1,
+            max_seq_len=seq_cap,
+            device=dev,
+            kv_cache_mode=kv_cache_mode,
+        )
         prompt_t = torch.tensor([prompt_ids], dtype=torch.long, device=dev)
         with torch.no_grad():
             prefill_logits, cache = self.model.forward_logits(prompt_t, past_key_values=cache)
