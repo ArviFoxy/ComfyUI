@@ -60,14 +60,14 @@ async def test_nano_banana_inline_references(monkeypatch):
 
         async def result():
             parts = session.post.call_args.kwargs["json"]["contents"][0]["parts"]
-            assert len(parts) == 3
+            assert len(parts) == 6
             assert parts[1]["inlineData"] != parts[2]["inlineData"]
             return {"candidates": [{"content": {"role": "model", "parts": [parts[1]]}}]}
 
         response.json.side_effect = result
         output = await GeminiNanoBanana3.execute(
             prompt="test", resolution={"resolution": "1K", "aspect_ratio": "1:1"},
-            background="auto", thinking_level="MINIMAL", images={"a": image, "b": image + 1},
+            background="transparent", thinking_level="MEDIUM", images={str(i): image + i / 5 for i in range(5)},
             seed=42, response_modalities="IMAGE",
         )
         assert len(output.result[0]) == 1
@@ -78,3 +78,21 @@ async def test_nano_banana_inline_references(monkeypatch):
         assert not kwargs["allow_redirects"]
         assert "session-example" not in str(kwargs["json"])
         assert "uploadImagesToStorage" not in kwargs["json"]
+        assert kwargs["json"]["generationConfig"]["imageConfig"] == {
+            "imageSize": "1K", "aspectRatio": "1:1", "background": "TRANSPARENT",
+        }
+
+
+@pytest.mark.asyncio
+async def test_google_rejection_excludes_echoed_content():
+    from unittest.mock import AsyncMock
+
+    response = MagicMock(status=400)
+    response.json = AsyncMock(return_value={"error": {
+        "status": "INVALID_ARGUMENT", "message": 'Unknown name "imageOutputOptions" secret private text',
+    }})
+    assert await google_client.rejection(response, "secret") == (
+        "Google Gemini returned HTTP 400 (INVALID_ARGUMENT). Unsupported request field imageOutputOptions"
+    )
+    response.json.side_effect = ValueError()
+    assert await google_client.rejection(response, "secret") == "Google Gemini returned HTTP 400"

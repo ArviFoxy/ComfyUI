@@ -9,6 +9,25 @@ from comfy.cli_args import args
 from comfy_api_nodes.apis.gemini import GeminiGenerateContentResponse
 
 
+async def rejection(response, key):
+    # Extract schema diagnostics only. Google may echo submitted content in messages.
+    prefix = f"Google Gemini returned HTTP {response.status}"
+    try:
+        body = await response.json(content_type=None)
+    except (ValueError, aiohttp.ClientError, TimeoutError):
+        return prefix
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return prefix
+    status = str(error.get("status", ""))
+    if re.fullmatch(r"[A-Z_]{1,64}", status):
+        prefix += f" ({status})"
+    unknown = re.search(r'Unknown name "([a-zA-Z_][a-zA-Z_0-9]{0,63})"', str(error.get("message")))
+    if unknown:
+        prefix += f". Unsupported request field {unknown[1]}"
+    return prefix.replace(key, "[redacted]")
+
+
 class GeminiProvider:
     def __init__(self):
         self.session_key = None
@@ -42,7 +61,7 @@ class GeminiProvider:
                 async with session.post(url, headers={"x-goog-api-key": key}, json=payload,
                                         allow_redirects=False) as response:
                     if response.status != 200:
-                        raise RuntimeError(f"Google Gemini returned HTTP {response.status}. Check the model, key and quota.")
+                        raise RuntimeError(await rejection(response, key))
                     result = await response.json()
         except (aiohttp.ClientError, TimeoutError, ValueError):
             raise RuntimeError("Gemini request failed. Check the job before retrying.") from None

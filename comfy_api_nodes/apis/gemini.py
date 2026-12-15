@@ -133,17 +133,11 @@ class GeminiGenerationConfig(BaseModel):
     responseModalities: list[str] | None = Field(None)
 
 
-class GeminiImageOutputOptions(BaseModel):
-    mimeType: str = Field("image/png")
-    compressionQuality: int | None = Field(None)
-
-
 class GeminiImageConfig(BaseModel):
     aspectRatio: str | None = Field(None)
     imageSize: str | None = Field(None)
     background: str | None = Field(None)
     task: str | None = Field(None)
-    imageOutputOptions: GeminiImageOutputOptions = Field(default_factory=GeminiImageOutputOptions)
 
 
 class GeminiImageGenerationConfig(GeminiGenerationConfig):
