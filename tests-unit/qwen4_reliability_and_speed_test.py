@@ -876,6 +876,7 @@ def test_resident_block_cuda_graph_parity_invalidation_and_speedup() -> None:
     m_eager = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device="cpu", operations=ops)
     _init_deterministic_weights(m_eager, seed=77)
     m_eager = m_eager.to(dev).eval()
+    m_eager.model.enable_block_cuda_graphs = False
 
     m_graph = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device="cpu", operations=ops)
     m_graph.load_state_dict(m_eager.state_dict(), strict=True)
@@ -958,3 +959,62 @@ def test_resident_block_cuda_graph_parity_invalidation_and_speedup() -> None:
 
     assert torch.cuda.max_memory_allocated(dev) < 512 * 1024 * 1024
     assert graph_ms < eager_ms, f"Expected CUDA Graph decode faster than eager ({graph_ms:.3f} vs {eager_ms:.3f} ms/tok)"
+
+
+def test_qwen4_inference_mode_and_kv_cast_graph_safety():
+    """Tensors created under torch.inference_mode() must never fail on ._version access, and
+    KVCacheModel cast must bind live CUDA KV tensors before block CUDA Graph signature checks."""
+    ops = comfy_ops.mixed_precision_ops({}, torch.bfloat16)
+    cfg = _make_small_qwen4_config(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        hc_count=2,
+        hc_lowrank=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=32,
+        partial_rotary_factor=0.25,
+        mrope_section=[2, 1, 1],
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        ple_layer_idx=1,
+        ple_n_heads=2,
+        ple_head_dim=8,
+        ple_shard_sizes=[17, 19],
+    )
+    with torch.inference_mode():
+        m = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device="cpu", operations=ops).eval()
+        _init_deterministic_weights(m, seed=19)
+        assert m.model.layers[1].ple.ple_embedding.layer_multipliers.is_inference()
+        cache = m.create_cache(batch_size=1, max_seq_len=32, device=torch.device("cpu"), dtype=torch.bfloat16)
+        logits, _ = m.forward_logits(torch.tensor([[1, 2, 3]], dtype=torch.long), past_key_values=cache, last_only=True)
+        assert torch.isfinite(logits).all()
+        logits2, _ = m.forward_logits(torch.tensor([[4]], dtype=torch.long), past_key_values=cache, last_only=True)
+        assert torch.isfinite(logits2).all()
+
+    if torch.cuda.is_available():
+        dev = torch.device("cuda:0")
+        with torch.inference_mode():
+            m_gpu = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device="cpu", operations=ops)
+            _init_deterministic_weights(m_gpu, seed=23)
+            m_gpu = m_gpu.to(dev).eval()
+            counters = qwen4_mod.attach_qwen4_execution_counters(m_gpu)
+            kv_model = m_gpu.init_kv_cache(1, 32, dev, torch.bfloat16)
+            kv_model.to_empty(device=dev)
+            for p in kv_model.parameters():
+                p.zero_()
+            for layer_dict in kv_model.layers:
+                for ww in layer_dict.values():
+                    ww.comfy_cast_weights = False
+            m_gpu.forward_logits(torch.tensor([[1, 2, 3]], dtype=torch.long, device=dev), past_key_values=kv_model, last_only=True)
+            for tid in (4, 5, 6, 7):
+                lg, _ = m_gpu.forward_logits(torch.tensor([[tid]], dtype=torch.long, device=dev), past_key_values=kv_model, last_only=True)
+                assert torch.isfinite(lg).all()
+            # Layer 0 (GDN, non-PLE) must capture and replay inside past_kv.cast(dev)!
+            assert counters.graph_block_captures >= 1
+            assert counters.graph_block_replays >= 2

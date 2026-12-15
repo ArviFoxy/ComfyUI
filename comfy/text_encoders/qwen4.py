@@ -48,6 +48,13 @@ def _qwen4_layer_types(n: int, interval: int = 4) -> list[str]:
     return [("full_attention" if (i + 1) % interval == 0 else "linear_attention") for i in range(n)]
 
 
+def _tensor_version_safe(t: torch.Tensor) -> int:
+    """Return tensor version counter, or -1 for inference-mode tensors (which do not track _version)."""
+    if t.is_inference():
+        return -1
+    return int(t._version)
+
+
 @dataclass
 class Qwen4Config:
     vocab_size: int = 248320
@@ -475,9 +482,15 @@ class HyperConnection(nn.Module):
         self._hc_fused_cache = None
         return super()._apply(fn, recurse)
 
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        self._hc_fused_cache = None
+        return super()._load_from_state_dict(state_dict, prefix, *args)
+
     @staticmethod
     def _is_plain_resident_linear(mod: Optional[nn.Module], device: torch.device) -> bool:
         if mod is None:
+            return False
+        if getattr(mod, "_v", None) is not None:
             return False
         w = getattr(mod, "weight", None)
         if w is None or isinstance(w, comfy.ops.QuantizedTensor):
@@ -513,11 +526,11 @@ class HyperConnection(nn.Module):
             w_up = self.input_mix_weight_up.weight
             sig = (
                 int(w_dn.data_ptr()),
-                int(w_dn._version),
+                _tensor_version_safe(w_dn),
                 int(w_inj.data_ptr()),
-                int(w_inj._version),
+                _tensor_version_safe(w_inj),
                 int(w_up.data_ptr()),
-                int(w_up._version),
+                _tensor_version_safe(w_up),
                 x.device,
                 x.dtype,
             )
@@ -1876,6 +1889,10 @@ class Qwen4PLEEmbedding(nn.Module):
         )
         self._hash_const_cache: Optional[tuple[Any, np.ndarray, np.ndarray, np.ndarray]] = None
 
+    def _apply(self, fn, recurse=True):
+        self._hash_const_cache = None
+        return super()._apply(fn, recurse)
+
     def _load_from_state_dict(self, state_dict, prefix, *args):
         self._hash_const_cache = None
         super()._load_from_state_dict(state_dict, prefix, *args)
@@ -1883,11 +1900,11 @@ class Qwen4PLEEmbedding(nn.Module):
     def _get_hash_constants(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         sig = (
             int(self.layer_multipliers.data_ptr()),
-            int(self.layer_multipliers._version),
+            _tensor_version_safe(self.layer_multipliers),
             int(self.ngram_heads_offsets.data_ptr()),
-            int(self.ngram_heads_offsets._version),
+            _tensor_version_safe(self.ngram_heads_offsets),
             int(self.ngram_heads_vocab_sizes.data_ptr()),
-            int(self.ngram_heads_vocab_sizes._version),
+            _tensor_version_safe(self.ngram_heads_vocab_sizes),
         )
         cached = self._hash_const_cache
         if cached is not None and cached[0] == sig:
@@ -2109,7 +2126,7 @@ class Qwen4Transformer(nn.Module):
         self.config = config
         self.prefetch_dynamic_vbars = True
         self.graph_dynamic_vbar_blocks = False  # MoE host sync + eager sigmoid-GDN decode
-        self.enable_block_cuda_graphs = False  # Opt-in resident block CUDA Graph capture
+        self.enable_block_cuda_graphs = True  # Auto-enabled for resident blocks (respects --disable-cuda-graphs)
         self._accepts_host_token_id = True
         self.vocab_size = config.vocab_size
 
@@ -2173,6 +2190,7 @@ class Qwen4Transformer(nn.Module):
         if (
             not self.enable_block_cuda_graphs
             or comfy.model_management.args.disable_cuda_graphs
+            or getattr(layer, "_v_block", None) is not None
             or not res_hc.is_cuda
             or res_hc.shape[0] != 1
             or res_hc.shape[1] != 1
@@ -2262,6 +2280,8 @@ class Qwen4Transformer(nn.Module):
             if getattr(sub, "weight_lowvram_function", None) is not None:
                 return None
             if hasattr(sub, "_v"):
+                if getattr(sub, "comfy_cast_weights", False):
+                    return None
                 vs = getattr(sub, "_v_signature", None)
                 if vs is None:
                     return None
@@ -2272,13 +2292,13 @@ class Qwen4Transformer(nn.Module):
                 raw = p._qdata if isinstance(p, comfy.ops.QuantizedTensor) else p
                 if raw.is_meta or raw.device != dev:
                     return None
-                storage_sig.append((int(raw.data_ptr()), tuple(raw.shape), str(raw.dtype), int(raw._version)))
+                storage_sig.append((int(raw.data_ptr()), tuple(raw.shape), str(raw.dtype), _tensor_version_safe(raw)))
             for b in sub._buffers.values():
                 if b is None:
                     continue
                 if b.is_meta or b.device != dev:
                     return None
-                storage_sig.append((int(b.data_ptr()), tuple(b.shape), str(b.dtype), int(b._version)))
+                storage_sig.append((int(b.data_ptr()), tuple(b.shape), str(b.dtype), _tensor_version_safe(b)))
 
         freqs_sig = tuple((tuple(t.shape), str(t.dtype)) for t in freqs_tensors)
         return (
@@ -2503,50 +2523,51 @@ class Qwen4Transformer(nn.Module):
             if fixed_kv:
                 past_kv.prepare(seq_len)
 
-            # Opt-in safe resident block CUDA Graph capture/replay for single-token decode.
-            graph_out = None
-            if self.enable_block_cuda_graphs:
-                gsig = self._build_block_graph_signature(i, layer, res_hc, past_kv, freqs_cis, has_padding_mask)
-                if gsig is not None:
-                    graph_out = self._run_block_with_cuda_graph(i, layer, res_hc, past_kv, freqs_cis, gsig, counters)
-                elif counters is not None and hasattr(counters, "graph_block_eager_fallbacks"):
-                    counters.graph_block_eager_fallbacks += 1
+            def core():
+                nonlocal res_hc
+                with (past_kv.cast(res_hc.device) if fixed_kv else _nullcontext()), (
+                    layer_ple.cast(res_hc.device) if (fixed_kv and layer_ple is not None) else _nullcontext()
+                ):
+                    # Opt-in safe resident block CUDA Graph capture/replay for single-token decode.
+                    graph_out = None
+                    if self.enable_block_cuda_graphs:
+                        gsig = self._build_block_graph_signature(i, layer, res_hc, past_kv, freqs_cis, has_padding_mask)
+                        if gsig is not None:
+                            graph_out = self._run_block_with_cuda_graph(i, layer, res_hc, past_kv, freqs_cis, gsig, counters)
+                        elif counters is not None and hasattr(counters, "graph_block_eager_fallbacks"):
+                            counters.graph_block_eager_fallbacks += 1
 
-            if graph_out is not None:
-                res_hc = graph_out
+                    if graph_out is not None:
+                        res_hc = graph_out
+                        if next_key_values:
+                            next_key_values[i] = past_kv
+                        return
+
+                    out_hc, current_kv = layer(
+                        res_hc,
+                        attention_mask=mask,
+                        freqs_cis=freqs_cis,
+                        optimized_attention=optimized_attention,
+                        past_key_value=past_kv,
+                        position_ids=position_ids,
+                        input_ids=input_ids,
+                        ple_state=layer_ple,
+                        has_padding_mask=has_padding_mask,
+                        host_token_ids=host_token_ids if layer.has_ple else None,
+                    )
+                res_hc = out_hc
                 if next_key_values:
-                    next_key_values[i] = past_kv
-            else:
-                def core():
-                    nonlocal res_hc
-                    with (past_kv.cast(res_hc.device) if fixed_kv else _nullcontext()), (
-                        layer_ple.cast(res_hc.device) if (fixed_kv and layer_ple is not None) else _nullcontext()
-                    ):
-                        out_hc, current_kv = layer(
-                            res_hc,
-                            attention_mask=mask,
-                            freqs_cis=freqs_cis,
-                            optimized_attention=optimized_attention,
-                            past_key_value=past_kv,
-                            position_ids=position_ids,
-                            input_ids=input_ids,
-                            ple_state=layer_ple,
-                            has_padding_mask=has_padding_mask,
-                            host_token_ids=host_token_ids if layer.has_ple else None,
-                        )
-                    res_hc = out_hc
-                    if next_key_values:
-                        next_key_values[i] = current_kv
+                    next_key_values[i] = current_kv
 
-                comfy.model_prefetch.prefetch_queue_pop(
-                    prefetch_queue,
-                    res_hc.device,
-                    layer,
-                    res_hc.dtype,
-                    core=core,
-                    enable_graph=False,
-                    malloc_scope="block",
-                )
+            comfy.model_prefetch.prefetch_queue_pop(
+                prefetch_queue,
+                res_hc.device,
+                layer,
+                res_hc.dtype,
+                core=core,
+                enable_graph=False,
+                malloc_scope="block",
+            )
             if fixed_kv:
                 next_key_values[i].advance(seq_len)
                 if layer_ple is not None:
