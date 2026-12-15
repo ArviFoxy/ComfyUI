@@ -766,12 +766,6 @@ class Qwen4GatedDeltaNet(nn.Module):
 
         query, key, value = mixed_qkv.split([self.key_dim, self.key_dim, self.value_dim], dim=-1)
 
-        g_decay = -comfy.model_management.cast_to_device(self.A_log, x.device, torch.float32).exp()
-        dt_bias = comfy.model_management.cast_to_device(self.dt_bias, x.device, torch.float32)
-
-        beta = b.float().sigmoid()
-        g = g_decay * F.softplus(a.float() + dt_bias)
-
         query = query.reshape(batch_size, seq_len, self.num_key_heads, self.key_head_dim)
         key = key.reshape(batch_size, seq_len, self.num_key_heads, self.key_head_dim)
         value = value.reshape(batch_size, seq_len, self.num_value_heads, self.value_head_dim)
@@ -790,21 +784,40 @@ class Qwen4GatedDeltaNet(nn.Module):
 
             gdn_dec_op = resolve_comfy_kitchen_nvrtc_op("qwen4_gdn_decode_f32", x.device)
             if gdn_dec_op is not None:
-                out_t = gdn_dec_op(
-                    query[:, 0],
-                    key[:, 0],
-                    value[:, 0],
-                    g[:, 0],
-                    beta[:, 0],
+                if (
+                    self.A_log.device == x.device
+                    and self.dt_bias.device == x.device
+                    and self.A_log.dtype == self.dt_bias.dtype
+                    and self.A_log.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                ):
+                    a_log_t = self.A_log
+                    dt_bias_t = self.dt_bias
+                else:
+                    a_log_t = comfy.model_management.cast_to_device(self.A_log, x.device, torch.float32)
+                    dt_bias_t = comfy.model_management.cast_to_device(self.dt_bias, x.device, torch.float32)
+                core_attn_out = gdn_dec_op(
+                    query,
+                    key,
+                    value,
+                    a,
+                    b,
+                    a_log_t,
+                    dt_bias_t,
                     past_key_value.recurrent_state,
                     eps=self.rms_norm_eps,
+                    out_dtype=x.dtype,
                 )
-                core_attn_out = out_t.unsqueeze(1).to(x.dtype)
                 used_fused_gdn = True
                 if counters is not None and hasattr(counters, "gdn_fused_decode_cuda_calls"):
                     counters.gdn_fused_decode_cuda_calls += 1
 
         if not used_fused_gdn:
+            g_decay = -comfy.model_management.cast_to_device(self.A_log, x.device, torch.float32).exp()
+            dt_bias = comfy.model_management.cast_to_device(self.dt_bias, x.device, torch.float32)
+
+            beta = b.float().sigmoid()
+            g = g_decay * F.softplus(a.float() + dt_bias)
+
             if self.num_value_heads != self.num_key_heads:
                 rep = self.num_value_heads // self.num_key_heads
                 query = query.unsqueeze(3).expand(batch_size, seq_len, self.num_key_heads, rep, self.key_head_dim).reshape(
