@@ -1,35 +1,8 @@
-import base64
 import re
 
-from pydantic import BaseModel
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
-from comfy_api_nodes.apis.breezeblue import (
-    BreezeSavedVoice,
-    BreezeSaveVoiceRequest,
-    BreezeTextToSpeechRequest,
-    BreezeVoiceCloneRequest,
-    BreezeVoiceCloneResponse,
-    BreezeVoiceDesignRequest,
-    BreezeVoiceDesignResponse,
-    BreezeVoiceLocalizeRequest,
-    BreezeVoicePreviewJob,
-    BreezeVoicePreviewJobStatus,
-    BreezeVoiceRemixRequest,
-    BreezeVoiceSettings,
-)
-from comfy_api_nodes.util import (
-    ApiEndpoint,
-    audio_bytes_to_audio_input,
-    audio_ndarray_to_bytesio,
-    audio_tensor_to_contiguous_ndarray,
-    poll_op,
-    sync_op,
-    sync_op_raw,
-    validate_audio_duration,
-    validate_string,
-)
+from comfy_api.latest import IO, ComfyExtension
 
 BREEZE_VOICE = "BREEZE_VOICE"
 
@@ -180,26 +153,6 @@ BREEZE_REMIX_PRESETS = {
     "Delivery: singing": "DEL_04_01",
 }
 
-BREEZE_DOUBLE_UNIT_CHARS = (
-    "[\\u1100-\\u11ff\\u3005-\\u3007\\u3041-\\u3096\\u309d-\\u309f\\u30a1-\\u30fa\\u30fc-\\u30ff\\u3131-\\u318e"
-    "\\u31f0-\\u31ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\ua960-\\ua97f\\uac00-\\ud7a3\\ud7b0-\\ud7ff\\uf900-\\ufaff\\uff66-\\uff9d]"
-    "|\\ud82c[\\udc00-\\udd6f]|[\\ud840-\\ud8bf][\\udc00-\\udfff]"
-)
-
-
-def _text_price_badge(widget: str) -> IO.PriceBadge:
-    return IO.PriceBadge(
-        depends_on=IO.PriceBadgeDepends(widgets=[widget]),
-        expr=f"""
-        (
-          $t := widgets.{widget};
-          $type($t) = "string" and $length($t) > 0
-            ? {{"type":"usd","usd": ($length($t) + $count($match($t, /{BREEZE_DOUBLE_UNIT_CHARS}/))) * 0.0000429}}
-            : {{"type":"usd","usd": 0.0429, "format":{{"suffix":"/1K chars"}}}}
-        )
-        """,
-    )
-
 
 def _language_input(tooltip: str) -> IO.DynamicCombo.Input:
     names = BREEZE_TTS2_LANGUAGES + [name for name in BREEZE_LANGUAGES if name not in BREEZE_TTS2_LANGUAGES]
@@ -214,13 +167,6 @@ def _language_input(tooltip: str) -> IO.DynamicCombo.Input:
         ],
         tooltip=tooltip,
     )
-
-
-def _language_model(language: dict) -> tuple[str, str]:
-    name = language["language"]
-    if name in BREEZE_TTS2_LANGUAGES:
-        return BREEZE_LANGUAGES[name], BREEZE_MODELS[language["model"]]
-    return BREEZE_LANGUAGES[name], BREEZE_MODELS["Breeze TTS 2 Multilingual"]
 
 
 def _strength_input(tooltip: str) -> IO.Float.Input:
@@ -244,52 +190,6 @@ def _seed_input() -> IO.Int.Input:
         control_after_generate=True,
         tooltip="Seed controls whether the node should re-run; results are non-deterministic regardless of seed.",
     )
-
-
-async def _download_preview(cls: type[IO.ComfyNode], generated_voice_id: str) -> Input.Audio:
-    audio = await sync_op_raw(
-        cls,
-        ApiEndpoint(
-            path=f"/proxy/breezeblue/v1/voice-previews/{generated_voice_id}/stream",
-            query_params={"output_format": "wav"},
-        ),
-        as_binary=True,
-        asset_urls=True,
-    )
-    return audio_bytes_to_audio_input(audio)
-
-
-async def _save_voice(cls: type[IO.ComfyNode], generated_voice_id: str, request: BreezeSaveVoiceRequest) -> str:
-    response = await sync_op(
-        cls,
-        ApiEndpoint(path=f"/proxy/breezeblue/v1/voice-previews/{generated_voice_id}/save", method="POST"),
-        response_model=BreezeSavedVoice,
-        data=request,
-    )
-    return response.voice_id
-
-
-async def _preview_job(cls: type[IO.ComfyNode], kind: str, request: BaseModel) -> BreezeVoicePreviewJobStatus:
-    job = await sync_op(
-        cls,
-        ApiEndpoint(path=f"/proxy/breezeblue/v1/voice-previews/{kind}", method="POST"),
-        response_model=BreezeVoicePreviewJob,
-        data=request,
-    )
-    result = await poll_op(
-        cls,
-        ApiEndpoint(path=f"/proxy/breezeblue/v1/voice-previews/{kind}/{job.generation_job_id}"),
-        response_model=BreezeVoicePreviewJobStatus,
-        status_extractor=lambda r: r.status,
-        completed_statuses=["ready", "failed", "cancelled"],
-        failed_statuses=[],
-        queued_statuses=["admitted", "queued"],
-        poll_interval=2.0,
-    )
-    if result.status != "ready" or not result.generated_voice_id:
-        detail = f"{result.error.code}: {result.error.detail}" if result.error else "no preview was produced"
-        raise Exception(f"Breeze voice {kind} {result.status}, {detail}")
-    return result
 
 
 class BreezeVoiceSelector(IO.ComfyNode):
@@ -399,52 +299,12 @@ class BreezeTextToSpeech(IO.ComfyNode):
             outputs=[
                 IO.Audio.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_text_price_badge("text"),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        voice: str,
-        text: str,
-        language: dict,
-        delivery: dict,
-        speed: float,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(text, field_name="text", min_length=1)
-        validate_string(text, strip_whitespace=False, field_name="text", max_length=1000)
-        language_code, model_id = _language_model(language)
-        if delivery["delivery"] == "directed":
-            instructions = delivery["instructions"].strip() or None
-            voice_settings = BreezeVoiceSettings(guidance_scale=delivery["strength"], speed=speed)
-        else:
-            instructions = None
-            voice_settings = BreezeVoiceSettings(use_speaker_boost=delivery["speaker_boost"], speed=speed)
-        response = await sync_op_raw(
-            cls,
-            ApiEndpoint(
-                path=f"/proxy/breezeblue/v1/text-to-speech/{voice}",
-                method="POST",
-                query_params={"output_format": "wav"},
-            ),
-            data=BreezeTextToSpeechRequest(
-                text=text,
-                model_id=model_id,
-                language_code=language_code,
-                instructions=instructions,
-                voice_settings=voice_settings,
-            ),
-            as_binary=True,
-            asset_urls=True,
-        )
-        return IO.NodeOutput(audio_bytes_to_audio_input(response))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class BreezeVoiceDesign(IO.ComfyNode):
@@ -480,52 +340,12 @@ class BreezeVoiceDesign(IO.ComfyNode):
                 IO.Custom(BREEZE_VOICE).Output(display_name="voice"),
                 IO.Audio.Output(display_name="preview"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_text_price_badge("preview_text"),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        description: str,
-        preview_text: str,
-        language: dict,
-        strength: float,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(description, field_name="description", min_length=3)
-        validate_string(description, strip_whitespace=False, field_name="description", max_length=500)
-        validate_string(preview_text, field_name="preview_text", min_length=1)
-        validate_string(preview_text, strip_whitespace=False, field_name="preview_text", max_length=500)
-        language_code, model_id = _language_model(language)
-        response = await sync_op(
-            cls,
-            ApiEndpoint(
-                path="/proxy/breezeblue/v1/voice-previews/design",
-                method="POST",
-                query_params={"output_format": "wav"},
-            ),
-            response_model=BreezeVoiceDesignResponse,
-            data=BreezeVoiceDesignRequest(
-                voice_description=description,
-                text=preview_text,
-                model_id=model_id,
-                language_code=language_code,
-                guidance_scale=strength,
-            ),
-        )
-        preview = response.previews[0]
-        voice_id = await _save_voice(
-            cls,
-            preview.generated_voice_id,
-            BreezeSaveVoiceRequest(voice_name=description.strip()[:80], language_code=language_code),
-        )
-        return IO.NodeOutput(voice_id, audio_bytes_to_audio_input(base64.b64decode(preview.audio_base_64)))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class BreezeVoiceClone(IO.ComfyNode):
@@ -548,34 +368,12 @@ class BreezeVoiceClone(IO.ComfyNode):
                 IO.Custom(BREEZE_VOICE).Output(display_name="voice"),
                 IO.Audio.Output(display_name="preview"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"range_usd","min_usd":0.0031317,"max_usd":0.0126126,"format":{"approximate":true}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, audio: Input.Audio, remove_background_noise: bool, seed: int) -> IO.NodeOutput:
-        validate_audio_duration(audio, min_duration=3)
-        sample_rate = int(audio["sample_rate"])
-        waveform = audio["waveform"][..., : 60 * sample_rate]
-        reference = audio_ndarray_to_bytesio(audio_tensor_to_contiguous_ndarray(waveform), sample_rate, "mp4", "aac")
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/breezeblue/v1/voice-previews/clone", method="POST"),
-            response_model=BreezeVoiceCloneResponse,
-            data=BreezeVoiceCloneRequest(remove_background_noise=remove_background_noise),
-            files=[("files", ("reference.mp4", reference.getvalue(), "audio/mp4"))],
-            content_type="multipart/form-data",
-        )
-        preview = await _download_preview(cls, response.generated_voice_id)
-        voice_id = await _save_voice(cls, response.generated_voice_id, BreezeSaveVoiceRequest())
-        return IO.NodeOutput(voice_id, preview)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class BreezeVoiceRemix(IO.ComfyNode):
@@ -615,36 +413,12 @@ class BreezeVoiceRemix(IO.ComfyNode):
                 IO.Custom(BREEZE_VOICE).Output(display_name="voice"),
                 IO.Audio.Output(display_name="preview"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"range_usd","min_usd":0.0033891,"max_usd":0.0072072,"format":{"approximate":true}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, voice: str, change: dict, strength: float, seed: int) -> IO.NodeOutput:
-        if change["change"] == "custom":
-            validate_string(change["prompt"], field_name="prompt", min_length=1)
-            request = BreezeVoiceRemixRequest(voice_id=voice, prompt=change["prompt"], guidance_scale=strength)
-        else:
-            request = BreezeVoiceRemixRequest(
-                voice_id=voice,
-                preset_id=BREEZE_REMIX_PRESETS[change["preset"]],
-                guidance_scale=strength,
-            )
-        result = await _preview_job(cls, "remix", request)
-        preview = await _download_preview(cls, result.generated_voice_id)
-        voice_id = await _save_voice(
-            cls,
-            result.generated_voice_id,
-            BreezeSaveVoiceRequest(language_code=result.language_code),
-        )
-        return IO.NodeOutput(voice_id, preview)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class BreezeVoiceLocalize(IO.ComfyNode):
@@ -669,28 +443,12 @@ class BreezeVoiceLocalize(IO.ComfyNode):
                 IO.Custom(BREEZE_VOICE).Output(display_name="voice"),
                 IO.Audio.Output(display_name="preview"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"range_usd","min_usd":0.0036036,"max_usd":0.0108537,"format":{"approximate":true}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, voice: str, language: str, seed: int) -> IO.NodeOutput:
-        language_code = BREEZE_LANGUAGES[language]
-        result = await _preview_job(cls, "localize", BreezeVoiceLocalizeRequest(voice_id=voice, language_code=language_code))
-        preview = await _download_preview(cls, result.generated_voice_id)
-        voice_id = await _save_voice(
-            cls,
-            result.generated_voice_id,
-            BreezeSaveVoiceRequest(voice_name=f"{voice} ({language})", language_code=language_code),
-        )
-        return IO.NodeOutput(voice_id, preview)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class BreezeExtension(ComfyExtension):

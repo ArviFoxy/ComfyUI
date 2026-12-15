@@ -1,0 +1,1034 @@
+diff --git a/src/components/actionbar/ComfyRunButton/ComfyRunButton.vue b/src/components/actionbar/ComfyRunButton/ComfyRunButton.vue
+index 608620e..357f2f6 100644
+--- a/src/components/actionbar/ComfyRunButton/ComfyRunButton.vue
++++ b/src/components/actionbar/ComfyRunButton/ComfyRunButton.vue
+@@ -2 +2 @@
+-  <component :is="selectRunButton()" />
++  <ComfyQueueButton />
+@@ -6,20 +6 @@
+-import { defineAsyncComponent } from 'vue'
+-
+-import { isCloud } from '@/platform/distribution/types'
+-
+-const CloudRunButtonWrapper = defineAsyncComponent(
+-  () => import('./CloudRunButtonWrapper.vue')
+-)
+-const ComfyQueueButton = defineAsyncComponent(
+-  () => import('@/platform/queue/components/run/ComfyQueueButton.vue')
+-)
+-const LocalRunButtonWrapper = defineAsyncComponent(
+-  () => import('@/platform/auth/components/LocalRunButtonWrapper.vue')
+-)
+-
+-function selectRunButton() {
+-  if (!isCloud) return LocalRunButtonWrapper
+-  return window.__CONFIG__?.subscription_required
+-    ? CloudRunButtonWrapper
+-    : ComfyQueueButton
+-}
++import ComfyQueueButton from '@/platform/queue/components/run/ComfyQueueButton.vue'
+diff --git a/src/main.ts b/src/main.ts
+index 3401281..3fd06f7 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -1 +0,0 @@
+-import { captureMessage } from '@sentry/vue'
+@@ -6 +4,0 @@ import { createApp } from 'vue'
+-import type { App as VueApp } from 'vue'
+@@ -8 +5,0 @@ import type { App as VueApp } from 'vue'
+-import { setAssertReporter } from '@/base/assert'
+@@ -12,17 +9,2 @@ import { LGraph } from '@/lib/litegraph/src/litegraph'
+-import { installCloudApiAuth } from '@/platform/auth/cloudApiAuthProvider'
+-import { firebaseIdentity } from '@/platform/auth/firebaseIdentity'
+-import {
+-  configValueOrDefault,
+-  useRemoteConfigStore
+-} from '@/platform/remoteConfig/remoteConfigStore'
+-import { reportAssertFailure } from '@/platform/telemetry/assertFailureReporter'
+-import { reportFirebaseConfigSource } from '@/platform/telemetry/firebaseConfigSourceTelemetry'
+-import { initSentry } from '@/platform/telemetry/initSentry'
+-import {
+-  markStoresPending,
+-  markStoresReady
+-} from '@/platform/telemetry/storeReadiness'
+-import { syncHostUserIdWithFirebaseAuth } from '@/platform/telemetry/hostUserIdSync'
+-import '@/platform/telemetry/initErrorReporter'
+-import { flushErrorReports } from '@comfyorg/telemetry/reportError'
+-import { bootstrapTracer } from '@/platform/telemetry/perf/bootstrapTracer'
++import { useRemoteConfigStore } from '@/platform/remoteConfig/remoteConfigStore'
++import { markStoresPending, markStoresReady } from '@/platform/telemetry/storeReadiness'
+@@ -32,6 +13,0 @@ import { captureSafeExtensionBoot } from '@/platform/customNodes/safeExtensionBo
+-import { isDesktop, isNightly } from '@/platform/distribution/types'
+-import { stripPaymentReturnParams } from '@/platform/billing/subscription/utils/paymentReturnUrl'
+-import { useToast } from '@/components/ui/toast/toastStore'
+-import { createToastId } from '@/types/toastId'
+-import { installWorkspaceApiAuth } from '@/platform/workspace/api/workspaceApiAuth'
+-import { api } from '@/scripts/api'
+@@ -40,3 +15,0 @@ import { attachLegacyUI } from '@/core/legacyUI/attachLegacyUI'
+-import { handleDesktopWorkflowHandoff } from '@/platform/openOnCloud/desktopWorkflowRelay'
+-import { startLocalOpenOnCloudRollout } from '@/platform/openOnCloud/localOpenOnCloudRollout'
+-
+@@ -44 +16,0 @@ import App from './App.vue'
+-// Intentionally relative import to ensure the CSS is loaded in the right order (after litegraph.css)
+@@ -46 +18 @@ import './assets/css/style.css'
+-import { i18n, syncDocumentLanguage, t } from './i18n'
++import { i18n, syncDocumentLanguage } from './i18n'
+@@ -49,128 +20,0 @@ import { installTranslationSafeDomOps } from '@/base/dom/translationSafeDomOps'
+-const isCloud = __DISTRIBUTION__ === 'cloud'
+-const hasHostTelemetryBridge = Boolean(window.__comfyDesktop2?.Telemetry)
+-
+-async function loadRemoteConfigBeforeFirebase(): Promise<void> {
+-  await bootstrapTracer.settle('startup/remote-config', async () => {
+-    const { loadRemoteConfigUntilReady, refreshRemoteConfig } =
+-      await import('@/platform/remoteConfig/refreshRemoteConfig')
+-    if (isCloud) await loadRemoteConfigUntilReady()
+-    else await refreshRemoteConfig({ useAuth: false })
+-  })
+-}
+-
+-async function startTelemetry(): Promise<void> {
+-  if (isCloud) {
+-    await bootstrapTracer.settle('startup/telemetry-init', async () => {
+-      const { initTelemetry } =
+-        await import('@/platform/telemetry/initTelemetry')
+-      await initTelemetry()
+-    })
+-
+-    const { startFeatureFlagTelemetry } =
+-      await import('@/composables/useFeatureFlags')
+-    const stopFeatureFlagTelemetry = startFeatureFlagTelemetry()
+-    import.meta.hot?.dispose(stopFeatureFlagTelemetry)
+-  }
+-
+-  if (hasHostTelemetryBridge) {
+-    const { initHostTelemetry } =
+-      await import('@/platform/telemetry/initHostTelemetry')
+-    initHostTelemetry()
+-  }
+-}
+-
+-async function startLocalAuthSession(): Promise<boolean> {
+-  if (isCloud) return false
+-  return bootstrapTracer.settle('startup/local-auth', async () => {
+-    const desktopHostAuth = window.__comfyDesktop2?.Auth
+-    if (desktopHostAuth) {
+-      const { startDesktopHostSession } =
+-        await import('@/platform/auth/desktopHost/desktopHostSession')
+-      await startDesktopHostSession(desktopHostAuth)
+-      return false
+-    }
+-    const { startLocalWebSession } =
+-      await import('@/platform/auth/localWeb/localWebSession')
+-    const signInNotice = createToastId()
+-    const started = await startLocalWebSession({
+-      onPopupBlocked: () =>
+-        useToast().error(t('auth.desktopHost.popupBlocked'), {
+-          id: signInNotice
+-        }),
+-      onSignInFailed: () =>
+-        useToast().error(t('auth.desktopHost.signInFailed'), {
+-          id: signInNotice
+-        })
+-    })
+-    return started === 'sign-in-failed'
+-  })
+-}
+-
+-function showLocalSignInFailure(pinia: Pinia, failed: boolean): void {
+-  if (failed) useToast(pinia).error(t('auth.desktopHost.signInFailed'))
+-}
+-
+-function startLocalBillingWebFlag(pinia: Pinia): void {
+-  if (isCloud) return
+-  void import('@/platform/billing/stores/localBillingWebFlagStore').then(
+-    ({ useLocalBillingWebFlagStore }) => useLocalBillingWebFlagStore(pinia)
+-  )
+-}
+-
+-async function startLocalOpenOnCloud(pinia: Pinia): Promise<void> {
+-  if (isCloud) return
+-  const { useAuthStore } = await import('@/stores/authStore')
+-  const authStore = useAuthStore(pinia)
+-  const stop = startLocalOpenOnCloudRollout(
+-    () => authStore.userId,
+-    async () =>
+-      (await authStore.getIdToken()) ??
+-      (await authStore.getWorkspaceAuthToken())
+-  )
+-  import.meta.hot?.dispose(stop)
+-}
+-
+-function initFirebaseIdentity(): void {
+-  const phaseFirebase = bootstrapTracer.startPhase('startup/firebase-init')
+-  try {
+-    firebaseIdentity.initialize()
+-  } finally {
+-    phaseFirebase.stop()
+-    if (isCloud) reportFirebaseConfigSource()
+-  }
+-}
+-
+-function resolveRuntimeSentryDsn(): string {
+-  return isCloud
+-    ? configValueOrDefault(
+-        useRemoteConfigStore().config,
+-        'sentry_dsn',
+-        __SENTRY_DSN__
+-      )
+-    : __SENTRY_DSN__
+-}
+-
+-function initErrorReporting(app: VueApp, pinia: Pinia): void {
+-  const dsn = resolveRuntimeSentryDsn()
+-  const phaseSentry = bootstrapTracer.startPhase('startup/sentry-init')
+-  initSentry({ app, dsn, enabled: !import.meta.env.DEV && !!dsn, isCloud })
+-  phaseSentry.stop()
+-
+-  flushErrorReports()
+-
+-  setAssertReporter(
+-    (message, context) => {
+-      if (isDesktop) {
+-        captureMessage(message, { level: 'warning', extra: context })
+-      }
+-      if (isCloud) {
+-        reportAssertFailure(message, context)
+-      }
+-      if (isNightly) {
+-        useToast(pinia).warning('Assertion failed', { description: message })
+-      }
+-    },
+-    { forwardsToRum: isCloud }
+-  )
+-}
+-
+@@ -189,2 +32,0 @@ async function bootstrap(pinia: Pinia): Promise<void> {
+-  bootstrapTracer.recordSinceTimeOrigin('startup/entry-modules')
+-  api.captureLaunchContext()
+@@ -192,11 +34 @@ async function bootstrap(pinia: Pinia): Promise<void> {
+-
+-  if (isCloud) {
+-    stripPaymentReturnParams()
+-    installCloudApiAuth()
+-  }
+-  installWorkspaceApiAuth()
+-
+-  bootstrapTracer.armWatchdog()
+-
+-  await loadRemoteConfigBeforeFirebase()
+-
++  useRemoteConfigStore(pinia).acceptConfig({}, false)
+@@ -204,6 +36 @@ async function bootstrap(pinia: Pinia): Promise<void> {
+-
+-  await startTelemetry()
+-  const localSignInFailed = await startLocalAuthSession()
+-  initFirebaseIdentity()
+-
+-  const router = await bootstrapTracer.settle('startup/router', createAppRouter)
++  const router = await createAppRouter()
+@@ -213,3 +39,0 @@ async function bootstrap(pinia: Pinia): Promise<void> {
+-
+-  initErrorReporting(app, pinia)
+-
+@@ -217 +40,0 @@ async function bootstrap(pinia: Pinia): Promise<void> {
+-
+@@ -219,9 +41,0 @@ async function bootstrap(pinia: Pinia): Promise<void> {
+-
+-  showLocalSignInFailure(pinia, localSignInFailed)
+-  startLocalBillingWebFlag(pinia)
+-  void startLocalOpenOnCloud(pinia)
+-
+-  if (isCloud && hasHostTelemetryBridge) {
+-    syncHostUserIdWithFirebaseAuth()
+-  }
+-
+@@ -229 +42,0 @@ async function bootstrap(pinia: Pinia): Promise<void> {
+-
+@@ -231 +43,0 @@ async function bootstrap(pinia: Pinia): Promise<void> {
+-
+@@ -234 +45,0 @@ async function bootstrap(pinia: Pinia): Promise<void> {
+-
+@@ -236 +46,0 @@ async function bootstrap(pinia: Pinia): Promise<void> {
+-  bootstrapTracer.milestone('app-mounted')
+@@ -241 +51 @@ setActivePinia(pinia)
+-if (!(await handleDesktopWorkflowHandoff())) await bootstrap(pinia)
++await bootstrap(pinia)
+diff --git a/src/platform/auth/firebaseIdentity.ts b/src/platform/auth/firebaseIdentity.ts
+index e042940..a9bccbe 100644
+--- a/src/platform/auth/firebaseIdentity.ts
++++ b/src/platform/auth/firebaseIdentity.ts
+@@ -1,5 +1,3 @@
+-import {
+-  browserLocalPersistence,
+-  browserSessionPersistence,
+-  indexedDBLocalPersistence
+-} from 'firebase/auth'
++import type { FirebaseIdentity } from '@comfyorg/account-core/firebase'
++import { brandIdentity } from '../../../packages/account-core/src/core/identity'
++import type { User } from 'firebase/auth'
+@@ -7,12 +5,3 @@ import {
+-import { createFirebaseIdentity } from '@comfyorg/account-core/firebase'
+-
+-import { getFirebaseConfig } from '@/config/firebase'
+-import { useRemoteConfigStore } from '@/platform/remoteConfig/remoteConfigStore'
+-
+-class FirebaseBeforeRemoteConfigError extends Error {
+-  constructor() {
+-    super(
+-      'Firebase resolved before remote config loaded: initialize() belongs after the startup/remote-config phase'
+-    )
+-    this.name = 'FirebaseBeforeRemoteConfigError'
+-  }
++function signedOut(callback: (user: User | null) => void) {
++  callback(null)
++  return () => {}
+@@ -21,5 +10,2 @@ class FirebaseBeforeRemoteConfigError extends Error {
+-function loadedFirebaseConfig() {
+-  if (useRemoteConfigStore().loadState === 'unloaded') {
+-    throw new FirebaseBeforeRemoteConfigError()
+-  }
+-  return getFirebaseConfig()
++async function unavailable(): Promise<never> {
++  throw new Error('This local editor does not use hosted accounts.')
+@@ -28,18 +14,13 @@ function loadedFirebaseConfig() {
+-/**
+- * `[DEFAULT]` keeps the session key persisted sign-ins and the e2e seed are
+- * stored under. Firebase reads an existing user from every listed persistence
+- * in order and migrates it into the first available one, so a session that
+- * vuefire's IndexedDB default persisted (the e2e seed too) is restored and
+- * settles in localStorage, where `setPersistence(auth, browserLocalPersistence)`
+- * used to move it.
+- */
+-export const firebaseIdentity = createFirebaseIdentity({
+-  options: loadedFirebaseConfig,
+-  appName: '[DEFAULT]',
+-  persistence: [
+-    browserLocalPersistence,
+-    indexedDBLocalPersistence,
+-    browserSessionPersistence
+-  ],
+-  watchPopupSignIn: true
+-})
++export const firebaseIdentity: FirebaseIdentity = {
++  ...brandIdentity<User>({ onUserChanged: signedOut }),
++  initialize: () => {},
++  onTokenChanged: signedOut,
++  currentUser: () => null,
++  signInWithGoogle: unavailable,
++  signInWithGitHub: unavailable,
++  signInWithEmail: unavailable,
++  createUserWithEmail: unavailable,
++  sendPasswordReset: unavailable,
++  updatePassword: unavailable,
++  signOut: async () => {}
++}
+diff --git a/src/platform/updates/common/releaseService.ts b/src/platform/updates/common/releaseService.ts
+index 4de3d38..2f92aba 100644
+--- a/src/platform/updates/common/releaseService.ts
++++ b/src/platform/updates/common/releaseService.ts
+@@ -1,2 +0,0 @@
+-import type { AxiosError, AxiosResponse } from 'axios'
+-import axios from 'axios'
+@@ -4,2 +1,0 @@ import { ref } from 'vue'
+-
+-import { getComfyApiBaseUrl } from '@/config/comfyApi'
+@@ -7,3 +2,0 @@ import type { components, operations } from '@/types/comfyRegistryTypes'
+-import { isAbortError } from '@/utils/typeGuardUtil'
+-
+-// Use generated types from OpenAPI spec
+@@ -13,7 +6,7 @@ type GetReleasesParams = operations['getReleaseNotes']['parameters']['query']
+-// Use generated error response type
+-type ErrorResponse = components['schemas']['ErrorResponse']
+-
+-const releaseApiClient = axios.create({
+-  headers: {
+-    'Content-Type': 'application/json'
+-  }
++export const useReleaseService = () => ({
++  isLoading: ref(false),
++  error: ref<string | null>(null),
++  getReleases: async (
++    _params: GetReleasesParams,
++    _options?: { signal?: AbortSignal; deployEnvironment?: string }
++  ): Promise<ReleaseNote[]> => []
+@@ -21,97 +13,0 @@ const releaseApiClient = axios.create({
+-
+-export const useReleaseService = () => {
+-  const isLoading = ref(false)
+-  const error = ref<string | null>(null)
+-
+-  const handleApiError = (
+-    err: unknown,
+-    context: string,
+-    routeSpecificErrors?: Record<number, string>
+-  ): string => {
+-    if (!axios.isAxiosError(err))
+-      return err instanceof Error
+-        ? `${context}: ${err.message}`
+-        : `${context}: Unknown error occurred`
+-
+-    const axiosError = err as AxiosError<ErrorResponse>
+-
+-    if (axiosError.response) {
+-      const { status, data } = axiosError.response
+-
+-      if (routeSpecificErrors && routeSpecificErrors[status])
+-        return routeSpecificErrors[status]
+-
+-      switch (status) {
+-        case 400:
+-          return `Bad request: ${data.message || 'Invalid input'}`
+-        case 401:
+-          return 'Unauthorized: Authentication required'
+-        case 403:
+-          return `Forbidden: ${data.message || 'Access denied'}`
+-        case 404:
+-          return `Not found: ${data.message || 'Resource not found'}`
+-        case 500:
+-          return `Server error: ${data.message || 'Internal server error'}`
+-        default:
+-          return `${context}: ${data.message || axiosError.message}`
+-      }
+-    }
+-
+-    return `${context}: ${axiosError.message}`
+-  }
+-
+-  const executeApiRequest = async <T>(
+-    apiCall: () => Promise<AxiosResponse<T>>,
+-    errorContext: string,
+-    routeSpecificErrors?: Record<number, string>
+-  ): Promise<T | null> => {
+-    isLoading.value = true
+-    error.value = null
+-
+-    try {
+-      const response = await apiCall()
+-      return response.data
+-    } catch (err) {
+-      if (isAbortError(err)) return null
+-
+-      error.value = handleApiError(err, errorContext, routeSpecificErrors)
+-      return null
+-    } finally {
+-      isLoading.value = false
+-    }
+-  }
+-
+-  const getReleases = async (
+-    params: GetReleasesParams,
+-    options: { signal?: AbortSignal; deployEnvironment?: string } = {}
+-  ): Promise<ReleaseNote[] | null> => {
+-    const { signal, deployEnvironment } = options
+-    const endpoint = '/releases'
+-    const errorContext = 'Failed to get releases'
+-    const routeSpecificErrors = {
+-      400: 'Invalid project or version parameter'
+-    }
+-
+-    const apiResponse = await executeApiRequest(
+-      () =>
+-        releaseApiClient.get<ReleaseNote[]>(endpoint, {
+-          baseURL: getComfyApiBaseUrl(),
+-          params,
+-          signal,
+-          headers: deployEnvironment
+-            ? { 'Comfy-Env': deployEnvironment }
+-            : undefined
+-        }),
+-      errorContext,
+-      routeSpecificErrors
+-    )
+-
+-    return apiResponse
+-  }
+-
+-  return {
+-    isLoading,
+-    error,
+-    getReleases
+-  }
+-}
+diff --git a/src/platform/workflow/core/services/defaultWorkflowService.ts b/src/platform/workflow/core/services/defaultWorkflowService.ts
+index d6427de..4a7f5c1 100644
+--- a/src/platform/workflow/core/services/defaultWorkflowService.ts
++++ b/src/platform/workflow/core/services/defaultWorkflowService.ts
+@@ -6 +6 @@ import { api } from '@/scripts/api'
+-import { defaultGraph } from '@/scripts/defaultGraph'
++import { blankGraph } from '@/scripts/defaultGraph'
+@@ -96 +96 @@ export function getDefaultWorkflow(): ComfyWorkflowJSON {
+-  return asTemplate(remoteDefaultWorkflow ?? defaultGraph)
++  return asTemplate(remoteDefaultWorkflow ?? blankGraph)
+diff --git a/src/platform/workflowErrors/missingModel/missingModelDownload.ts b/src/platform/workflowErrors/missingModel/missingModelDownload.ts
+index 142b233..57b6764 100644
+--- a/src/platform/workflowErrors/missingModel/missingModelDownload.ts
++++ b/src/platform/workflowErrors/missingModel/missingModelDownload.ts
+@@ -1,22 +1 @@
+-import { downloadUrlToHfRepoUrl, isCivitaiModelUrl } from '@/utils/formatUtil'
+-import { reportError } from '@comfyorg/telemetry/reportError'
+-import { isDesktop } from '@/platform/distribution/types'
+-import {
+-  WHITE_LISTED_URLS,
+-  isModelUrlAllowlisted
+-} from '@/platform/workflowErrors/missingModel/modelUrlAllowlist'
+-import { useElectronDownloadStore } from '@/stores/electronDownloadStore'
+-import { useSidebarTabStore } from '@/stores/workspace/sidebarTabStore'
+-
+-// Intentionally restrictive subset of model extensions permitted for download.
+-// Does not include .bin, .onnx, .gguf — see MODEL_FILE_EXTENSIONS in
+-// missingModelScan.ts for the broader scanning set.
+-const ALLOWED_SUFFIXES = [
+-  '.safetensors',
+-  '.sft',
+-  '.ckpt',
+-  '.pth',
+-  '.pt'
+-] as const
+-
+-const MODEL_LIBRARY_TAB_ID = 'model-library'
++import { isCivitaiModelUrl } from '@/utils/formatUtil'
+@@ -47,24 +26 @@ export type ModelDownloadDispatchOutcome =
+-function openUrlInNewTab(url: string, downloadAs?: string): void {
+-  try {
+-    const protocol = new URL(url).protocol
+-    if (protocol !== 'https:' && protocol !== 'http:') {
+-      console.warn('[missingModelDownload] Blocked unsupported URL scheme')
+-      return
+-    }
+-  } catch {
+-    console.warn('[missingModelDownload] Blocked malformed download URL')
+-    return
+-  }
+-
+-  const link = document.createElement('a')
+-  link.href = url
+-  if (downloadAs) link.download = downloadAs
+-  link.target = '_blank'
+-  link.rel = 'noopener noreferrer'
+-  link.click()
+-}
+-
+-export function openGatedRepoPage(url: string): void {
+-  if (!isTrustedHuggingFaceUrl(url)) return
+-  openUrlInNewTab(url)
+-}
++export function openGatedRepoPage(_url: string): void {}
+@@ -103,41 +59,3 @@ export function toBrowsableUrl(url: string): string {
+-export function isModelDownloadable(model: ModelWithUrl): boolean {
+-  if (!isModelUrlAllowlisted(model.url)) return false
+-  if (WHITE_LISTED_URLS.has(model.url)) return true
+-  if (!ALLOWED_SUFFIXES.some((suffix) => model.name.endsWith(suffix)))
+-    return false
+-  return true
+-}
+-
+-type Desktop2Download = NonNullable<
+-  NonNullable<typeof window.__comfyDesktop2>['downloadModel']
+->
+-
+-function modelDownloadRoute():
+-  | { host: 'desktop2'; download: Desktop2Download }
+-  | { host: 'electron' }
+-  | { host: 'browser' } {
+-  const bridge = window.__comfyDesktop2
+-  const isRemote = bridge?.isRemote?.() ?? window.__comfyDesktop2Remote ?? false
+-  if (bridge?.downloadModel && !isRemote) {
+-    return { host: 'desktop2', download: bridge.downloadModel.bind(bridge) }
+-  }
+-  return { host: isDesktop ? 'electron' : 'browser' }
+-}
+-
+-/**
+- * Only the Electron path needs a resolved `savePath`: the desktop2 bridge takes
+- * the logical directory name and decides where to write, and a browser opens
+- * the URL instead.
+- */
+-export function modelDownloadNeedsFolderPaths(): boolean {
+-  return modelDownloadRoute().host === 'electron'
+-}
+-
+-/** Whether downloads go to the Desktop 2 host, which reports their progress. */
+-export function hostReportsModelDownloadProgress(): boolean {
+-  return (
+-    modelDownloadRoute().host === 'desktop2' &&
+-    !!window.__comfyDesktop2?.onDownloadProgress
+-  )
+-}
+-
++export function isModelDownloadable(_model: ModelWithUrl) { return false }
++export function modelDownloadNeedsFolderPaths() { return false }
++export function hostReportsModelDownloadProgress() { return false }
+@@ -145,3 +63,3 @@ export function dispatchModelDownload(
+-  model: ModelWithUrl,
+-  paths: Record<string, string[]>,
+-  { revealLegacyDownload = true }: { revealLegacyDownload?: boolean } = {}
++  _model: ModelWithUrl,
++  _paths: Record<string, string[]>,
++  _options?: { revealLegacyDownload?: boolean }
+@@ -149,47 +67 @@ export function dispatchModelDownload(
+-  if (!isModelDownloadable(model)) {
+-    return { status: 'not-dispatched', reason: 'not-downloadable' }
+-  }
+-
+-  const route = modelDownloadRoute()
+-  if (route.host === 'desktop2') {
+-    try {
+-      return {
+-        status: 'host-requested',
+-        host: 'desktop2',
+-        hostResult: Promise.resolve(
+-          route.download(model.url, model.name, model.directory)
+-        )
+-      }
+-    } catch (error) {
+-      return { status: 'dispatch-failed', host: 'desktop2', error }
+-    }
+-  }
+-
+-  if (route.host === 'browser') {
+-    openUrlInNewTab(model.url, model.name)
+-    return { status: 'browser-requested' }
+-  }
+-
+-  const savePath = paths[model.directory]?.[0]
+-  if (!savePath) {
+-    return { status: 'not-dispatched', reason: 'missing-directory-path' }
+-  }
+-
+-  if (revealLegacyDownload) {
+-    useSidebarTabStore().activeSidebarTabId = MODEL_LIBRARY_TAB_ID
+-  }
+-  try {
+-    return {
+-      status: 'host-requested',
+-      host: 'electron',
+-      hostResult: Promise.resolve(
+-        useElectronDownloadStore().start({
+-          url: model.url,
+-          savePath,
+-          filename: model.name
+-        })
+-      )
+-    }
+-  } catch (error) {
+-    return { status: 'dispatch-failed', host: 'electron', error }
+-  }
++  return { status: 'not-dispatched', reason: 'not-downloadable' }
+@@ -198,25 +70 @@ export function dispatchModelDownload(
+-export function downloadModel(
+-  model: ModelWithUrl,
+-  paths: Record<string, string[]>
+-): void {
+-  const outcome = dispatchModelDownload(model, paths)
+-
+-  if (outcome.status === 'dispatch-failed') {
+-    reportError(outcome.error, {
+-      surface: 'platform',
+-      errorType: 'error_starting_model_download',
+-      tags: { host: outcome.host }
+-    })
+-    return
+-  }
+-
+-  if (outcome.status !== 'host-requested') return
+-
+-  void outcome.hostResult.catch((error: unknown) => {
+-    reportError(error, {
+-      surface: 'platform',
+-      errorType: 'error_starting_model_download',
+-      tags: { host: outcome.host }
+-    })
+-  })
+-}
++export function downloadModel(_model: ModelWithUrl, _paths: Record<string, string[]>): void {}
+@@ -234,151 +82 @@ export type ModelMetadataFetchOutcome = {
+-interface MetadataFetchResult extends ModelMetadataFetchOutcome {
+-  cacheable: boolean
+-}
+-
+-interface CivitaiModelFile {
+-  sizeKB: number
+-  downloadUrl: string
+-}
+-
+-interface CivitaiModelVersionResponse {
+-  files: CivitaiModelFile[]
+-}
+-
+-const metadataCache = new Map<string, ModelMetadataFetchOutcome>()
+-const inflight = new Map<string, Promise<ModelMetadataFetchOutcome>>()
+-
+-export function clearMetadataCache(): void {
+-  metadataCache.clear()
+-  inflight.clear()
+-}
+-
+-async function fetchCivitaiMetadata(
+-  url: string,
+-  signal?: AbortSignal
+-): Promise<MetadataFetchResult> {
+-  try {
+-    const pathname = new URL(url).pathname
+-    const versionIdMatch =
+-      pathname.match(/^\/api\/download\/models\/(\d+)$/) ??
+-      pathname.match(/^\/api\/v1\/models-versions\/(\d+)$/)
+-
+-    if (!versionIdMatch) {
+-      return {
+-        metadata: { fileSize: null, gatedRepoUrl: null },
+-        resolution: 'failed',
+-        cacheable: false
+-      }
+-    }
+-
+-    const [, modelVersionId] = versionIdMatch
+-    const apiUrl = `https://civitai.com/api/v1/model-versions/${modelVersionId}`
+-    const res = signal ? await fetch(apiUrl, { signal }) : await fetch(apiUrl)
+-    if (!res.ok) {
+-      return {
+-        metadata: { fileSize: null, gatedRepoUrl: null },
+-        resolution: 'failed',
+-        cacheable: false
+-      }
+-    }
+-
+-    const data: CivitaiModelVersionResponse = await res.json()
+-    const matchingFile = data.files.find((file) => {
+-      const downloadUrl = file.downloadUrl
+-      return (
+-        typeof downloadUrl === 'string' &&
+-        downloadUrl.length > 0 &&
+-        downloadUrl.startsWith(url)
+-      )
+-    })
+-    const fileSize = matchingFile?.sizeKB ? matchingFile.sizeKB * 1024 : null
+-    return {
+-      metadata: { fileSize, gatedRepoUrl: null },
+-      resolution: 'resolved',
+-      cacheable: true
+-    }
+-  } catch {
+-    return {
+-      metadata: { fileSize: null, gatedRepoUrl: null },
+-      resolution: 'failed',
+-      cacheable: false
+-    }
+-  }
+-}
+-
+-const GATED_STATUS_CODES = new Set([401, 403, 451])
+-const HUGGING_FACE_GATED_ERROR_CODE = 'GatedRepo'
+-
+-function failedMetadataResult(): MetadataFetchResult {
+-  return {
+-    metadata: { fileSize: null, gatedRepoUrl: null },
+-    resolution: 'failed',
+-    cacheable: false
+-  }
+-}
+-
+-function getGatedRepoUrl(url: string, response: Response): string | null {
+-  if (!isTrustedHuggingFaceUrl(url)) return null
+-  if (!GATED_STATUS_CODES.has(response.status)) return null
+-  if (response.headers.get('x-error-code') !== HUGGING_FACE_GATED_ERROR_CODE) {
+-    return null
+-  }
+-  return downloadUrlToHfRepoUrl(url)
+-}
+-
+-function getResolvedHeadMetadata(response: Response): MetadataFetchResult {
+-  const contentLength = response.headers.get('content-length')
+-  const parsedSize = contentLength ? parseInt(contentLength, 10) : null
+-  const fileSize =
+-    parsedSize !== null && !Number.isNaN(parsedSize) ? parsedSize : null
+-  return {
+-    metadata: { fileSize, gatedRepoUrl: null },
+-    resolution: 'resolved',
+-    cacheable: true
+-  }
+-}
+-
+-function getFailedHeadMetadata(
+-  url: string,
+-  response: Response
+-): MetadataFetchResult {
+-  const gatedRepoUrl = getGatedRepoUrl(url, response)
+-  if (!gatedRepoUrl) return failedMetadataResult()
+-  return {
+-    metadata: { fileSize: null, gatedRepoUrl },
+-    resolution: 'resolved',
+-    cacheable: true
+-  }
+-}
+-
+-async function fetchHeadMetadata(
+-  url: string,
+-  signal?: AbortSignal
+-): Promise<MetadataFetchResult> {
+-  try {
+-    // Deliberately uncredentialed HEADs prevent re-checks from clearing gating.
+-    const response = await fetch(url, {
+-      method: 'HEAD',
+-      ...(signal && { signal })
+-    })
+-    return response.ok
+-      ? getResolvedHeadMetadata(response)
+-      : getFailedHeadMetadata(url, response)
+-  } catch {
+-    return failedMetadataResult()
+-  }
+-}
+-
+-async function fetchMetadataResult(
+-  url: string,
+-  signal?: AbortSignal
+-): Promise<ModelMetadataFetchOutcome> {
+-  const result = isCivitaiModelUrl(url)
+-    ? await fetchCivitaiMetadata(url, signal)
+-    : await fetchHeadMetadata(url, signal)
+-  const outcome: ModelMetadataFetchOutcome = {
+-    metadata: result.metadata,
+-    resolution: result.resolution
+-  }
+-  if (result.cacheable) metadataCache.set(url, outcome)
+-  return outcome
+-}
++export function clearMetadataCache(): void {}
+@@ -387,2 +85,2 @@ export async function fetchModelMetadataWithStatus(
+-  url: string,
+-  { signal }: { signal?: AbortSignal } = {}
++  _url: string,
++  _options?: { signal?: AbortSignal }
+@@ -390,25 +88 @@ export async function fetchModelMetadataWithStatus(
+-  if (!isModelUrlAllowlisted(url)) {
+-    return {
+-      metadata: { fileSize: null, gatedRepoUrl: null },
+-      resolution: 'resolved'
+-    }
+-  }
+-
+-  const cached = metadataCache.get(url)
+-  if (cached !== undefined) return cached
+-
+-  // A cancellable consumer owns its request lifecycle. Do not join a shared
+-  // request that cannot be aborted with the caller's signal.
+-  if (signal) return fetchMetadataResult(url, signal)
+-
+-  const existing = inflight.get(url)
+-  if (existing) return existing
+-
+-  const promise = fetchMetadataResult(url)
+-
+-  inflight.set(url, promise)
+-  try {
+-    return await promise
+-  } finally {
+-    inflight.delete(url)
+-  }
++  return { metadata: { fileSize: null, gatedRepoUrl: null }, resolution: 'failed' }
+diff --git a/src/services/comfyRegistryService.ts b/src/services/comfyRegistryService.ts
+index 652ca58..6e998a0 100644
+--- a/src/services/comfyRegistryService.ts
++++ b/src/services/comfyRegistryService.ts
+@@ -11 +11,3 @@ const registryApiClient = axios.create({
+-  baseURL: API_BASE_URL,
++  adapter: async () => {
++    throw new Error('External registry disabled in the local editor')
++  },
+diff --git a/src/stores/apiKeyAuthStore.ts b/src/stores/apiKeyAuthStore.ts
+index 286983d..a289cb4 100644
+--- a/src/stores/apiKeyAuthStore.ts
++++ b/src/stores/apiKeyAuthStore.ts
+@@ -1 +0,0 @@
+-import { useEventListener } from '@vueuse/core'
+@@ -3,9 +1,0 @@ import { defineStore } from 'pinia'
+-import { computed, nextTick, ref, watch } from 'vue'
+-
+-import { useErrorHandling } from '@/composables/useErrorHandling'
+-import { t } from '@/i18n'
+-import { useToast } from '@/components/ui/toast/toastStore'
+-import { useAuthStoreAccess } from '@/platform/auth/authStoreAccess'
+-import { safeLocalStorage } from '@/base/storage/safeStorage'
+-import { reportError as reportTelemetryError } from '@comfyorg/telemetry/reportError'
+-import type { ApiKeyAuthHeader } from '@comfyorg/api-client/authTypes'
+@@ -17,172 +7,8 @@ type ComfyApiUser =
+-const STORAGE_KEY = 'comfy_api_key'
+-
+-const SAVE_FAILURE_DETAIL = {
+-  gone: 'auth.apiKey.storedForSessionDetail',
+-  kept: 'auth.apiKey.storedForSessionPreviousKeptDetail',
+-  unreadable: 'auth.apiKey.storedForSessionBlockedDetail'
+-} as const
+-
+-export const useApiKeyAuthStore = defineStore('apiKeyAuth', () => {
+-  const authStore = useAuthStoreAccess()
+-  let storageFailureReported = false
+-  const reportStorageFailure = (error: unknown) => {
+-    if (error instanceof DOMException && error.name === 'SecurityError') return
+-    if (storageFailureReported) return
+-    storageFailureReported = true
+-    reportTelemetryError(error, {
+-      surface: 'auth',
+-      errorType: 'api_key_storage_failed',
+-      level: 'warning'
+-    })
+-  }
+-
+-  const apiKey = ref<string | null>(safeLocalStorage.getItem(STORAGE_KEY))
+-
+-  useEventListener(window, 'storage', (event: StorageEvent) => {
+-    if (event.key !== null && event.key !== STORAGE_KEY) return
+-    if (!safeLocalStorage.isStorageArea(event.storageArea)) return
+-    apiKey.value = event.newValue
+-  })
+-
+-  const persistKey = (key: string): boolean => {
+-    if (safeLocalStorage.backend !== 'localStorage') return false
+-    const outcome = safeLocalStorage.write(STORAGE_KEY, key)
+-    if (outcome.result === 'ok') return true
+-    reportStorageFailure(outcome.error)
+-    return false
+-  }
+-
+-  const forgetPersistedKey = (): 'gone' | 'kept' | 'unreadable' => {
+-    if (safeLocalStorage.backend !== 'localStorage') return 'unreadable'
+-    const before = safeLocalStorage.read(STORAGE_KEY)
+-    if (!before.ok) {
+-      reportStorageFailure(before.error)
+-      return 'unreadable'
+-    }
+-    if (before.value === null) return 'gone'
+-    const removal = safeLocalStorage.remove(STORAGE_KEY)
+-    const after = safeLocalStorage.read(STORAGE_KEY)
+-    if (!after.ok) {
+-      reportStorageFailure(removal.ok ? after.error : removal.error)
+-      return 'unreadable'
+-    }
+-    if (after.value === null) return 'gone'
+-    reportStorageFailure(
+-      removal.ok ? new Error('API key storage removal failed') : removal.error
+-    )
+-    return 'kept'
+-  }
+-  const toast = useToast()
+-  const { wrapWithErrorHandlingAsync, toastErrorHandler } = useErrorHandling()
+-
+-  const currentUser = ref<ComfyApiUser | null>(null)
+-  const isAuthenticated = computed(() => !!currentUser.value)
+-
+-  const initializeUserFromApiKey = async (watchedApiKey: string) => {
+-    const createCustomerResponse = await authStore
+-      .createCustomer()
+-      .catch((err) => {
+-        console.error(err)
+-        return
+-      })
+-    if (apiKey.value !== watchedApiKey) return
+-    if (!createCustomerResponse) {
+-      forgetPersistedKey()
+-      apiKey.value = null
+-      throw new Error(t('auth.login.noAssociatedUser'))
+-    }
+-    currentUser.value = createCustomerResponse
+-  }
+-
+-  // The stored key and its validated user form one session value: replacing
+-  // the key ends the previous user's session immediately instead of exposing
+-  // the old user while the new key validates.
+-  watch(
+-    apiKey,
+-    async (watchedApiKey) => {
+-      currentUser.value = null
+-      if (watchedApiKey) {
+-        await nextTick()
+-        if (apiKey.value !== watchedApiKey) return
+-        void initializeUserFromApiKey(watchedApiKey)
+-      }
+-    },
+-    { immediate: true }
+-  )
+-
+-  const reportError = (error: unknown) => {
+-    if (error instanceof Error && error.message === 'STORAGE_FAILED') {
+-      toast.error(t('auth.apiKey.storageFailed'), {
+-        description: t('auth.apiKey.storageFailedDetail')
+-      })
+-    } else {
+-      toastErrorHandler(error)
+-    }
+-  }
+-
+-  const storeApiKey = wrapWithErrorHandlingAsync(async (newApiKey: string) => {
+-    const persisted = persistKey(newApiKey)
+-    apiKey.value = newApiKey
+-    if (!persisted) {
+-      toast.warning(t('auth.apiKey.storedForSession'), {
+-        description: t(SAVE_FAILURE_DETAIL[forgetPersistedKey()]),
+-        duration: 8000
+-      })
+-      return true
+-    }
+-    toast.success(t('auth.apiKey.stored'), {
+-      description: t('auth.apiKey.storedDetail'),
+-      duration: 5000
+-    })
+-    return true
+-  }, reportError)
+-
+-  const clearStoredApiKey = wrapWithErrorHandlingAsync(async () => {
+-    const removal = forgetPersistedKey()
+-    apiKey.value = null
+-    if (removal !== 'gone') {
+-      toast.warning(t('auth.apiKey.clearedForSession'), {
+-        description: t(
+-          removal === 'kept'
+-            ? 'auth.apiKey.clearedForSessionDetail'
+-            : 'auth.apiKey.clearedForSessionBlockedDetail'
+-        ),
+-        duration: 8000
+-      })
+-      return true
+-    }
+-    toast.success(t('auth.apiKey.cleared'), {
+-      description: t('auth.apiKey.clearedDetail'),
+-      duration: 5000
+-    })
+-    return true
+-  }, reportError)
+-
+-  const getApiKey = () => apiKey.value
+-
+-  /**
+-   * Retrieves the appropriate authentication header for API requests if an
+-   * API key is available, otherwise returns null.
+-   */
+-  const getAuthHeader = (): ApiKeyAuthHeader | null => {
+-    const comfyOrgApiKey = getApiKey()
+-    if (comfyOrgApiKey) {
+-      return {
+-        'X-API-KEY': comfyOrgApiKey
+-      }
+-    }
+-    return null
+-  }
+-
+-  return {
+-    // State
+-    currentUser,
+-    isAuthenticated,
+-
+-    // Actions
+-    storeApiKey,
+-    clearStoredApiKey,
+-    getAuthHeader,
+-    getApiKey
+-  }
+-})
++export const useApiKeyAuthStore = defineStore('apiKeyAuth', () => ({
++  currentUser: null as ComfyApiUser | null,
++  isAuthenticated: false,
++  storeApiKey: async (_key: string) => false,
++  clearStoredApiKey: async () => true,
++  getAuthHeader: () => null,
++  getApiKey: (): string | null => null
++}))

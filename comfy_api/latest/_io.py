@@ -1870,7 +1870,7 @@ class Schema:
 
     A node can also override the default input behaviour and receive the whole list in a single call. This is done by setting a class attribute `INPUT_IS_LIST` to ``True``.
 
-    Comfy Docs: https://docs.comfy.org/custom-nodes/backend/lists#list-processing
+    Comfy Docs: https://docs.disabled.invalid/custom-nodes/backend/lists#list-processing
     """
     is_output_node: bool=False
     """Flags this node as an output node, causing any inputs it requires to be executed.
@@ -1881,7 +1881,7 @@ class Schema:
 
     By default, a node is not considered an output. Set ``OUTPUT_NODE = True`` to specify that it is.
 
-    Comfy Docs: https://docs.comfy.org/custom-nodes/backend/server_overview#output-node
+    Comfy Docs: https://docs.disabled.invalid/custom-nodes/backend/server_overview#output-node
     """
     is_deprecated: bool=False
     """Flags a node as deprecated, indicating to users that they should find alternatives to this node."""
@@ -1890,7 +1890,7 @@ class Schema:
     is_dev_only: bool=False
     """Flags a node as dev-only, hiding it from search/menus unless dev mode is enabled."""
     is_api_node: bool=False
-    """Flags a node as an API node. See: https://docs.comfy.org/tutorials/api-nodes/overview."""
+    """Flags a node as an API node. See: https://docs.disabled.invalid/tutorials/api-nodes/overview."""
     price_badge: PriceBadge | None = None
     """Optional client-evaluated pricing badge declaration for this node."""
     not_idempotent: bool=False
@@ -2195,7 +2195,7 @@ class _ComfyNodeBaseInternal(_ComfyNodeInternal):
         Params should match the nodes execution ``FUNCTION`` (self, and all inputs by name).
         Will be executed repeatedly until it returns an empty list, or all requested items were already evaluated (and sent as params).
 
-        Comfy Docs: https://docs.comfy.org/custom-nodes/backend/lazy_evaluation#defining-check-lazy-status
+        Comfy Docs: https://docs.disabled.invalid/custom-nodes/backend/lazy_evaluation#defining-check-lazy-status
         """
         return [name for name in kwargs if kwargs[name] is None]
 
@@ -2503,7 +2503,7 @@ class ComfyNode(_ComfyNodeBaseInternal):
         Params should match the nodes execution ``FUNCTION`` (self, and all inputs by name).
         Will be executed repeatedly until it returns an empty list, or all requested items were already evaluated (and sent as params).
 
-        Comfy Docs: https://docs.comfy.org/custom-nodes/backend/lazy_evaluation#defining-check-lazy-status
+        Comfy Docs: https://docs.disabled.invalid/custom-nodes/backend/lazy_evaluation#defining-check-lazy-status
         """
         return [name for name in kwargs if kwargs[name] is None]
 

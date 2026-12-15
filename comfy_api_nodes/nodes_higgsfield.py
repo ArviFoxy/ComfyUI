@@ -1,16 +1,6 @@
 from typing_extensions import override
 
 from comfy_api.latest import IO, ComfyExtension
-from comfy_api_nodes.apis.higgsfield import HiggsfieldRequestStatus, MotionTransferRequest
-from comfy_api_nodes.util import (
-    download_url_to_video_output,
-    get_number_of_images,
-    router_op,
-    upload_images_to_comfyapi,
-    upload_video_to_comfyapi,
-    validate_string,
-    validate_video_duration,
-)
 
 
 class HiggsfieldMotionTransferNode(IO.ComfyNode):
@@ -67,46 +57,12 @@ class HiggsfieldMotionTransferNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model.resolution"]),
-                expr="""
-                (
-                  $rates := {"480p": 0.45474, "720p": 0.97383, "1080p": 2.33376};
-                  {"type":"usd","usd": $lookup($rates, $lookup(widgets, "model.resolution")),
-                   "format":{"suffix":"/second"}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        video = model["video"]
-        validate_video_duration(video, min_duration=4)
-        if video.get_duration() > 30:
-            video = video.as_trimmed(duration=30)
-        images = list(model["reference_images"].values())
-        if sum(get_number_of_images(i) for i in images) > 8:
-            raise ValueError("At most 8 reference images are supported.")
-        validate_string(model["prompt"], strip_whitespace=False, max_length=10000)
-        result = await router_op(
-            cls,
-            "higgsfield/higgsfield-genjutsu-motion-transfer-v1.0",
-            response_model=HiggsfieldRequestStatus,
-            data=MotionTransferRequest(
-                prompt=model["prompt"],
-                video_url=await upload_video_to_comfyapi(cls, video),
-                image_urls=await upload_images_to_comfyapi(cls, images, max_images=8),
-                resolution=model["resolution"],
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(result.video.url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HiggsfieldExtension(ComfyExtension):

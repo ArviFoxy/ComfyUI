@@ -1,34 +1,6 @@
-import math
-
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
-from comfy_api_nodes.apis.magnific import (
-    ImageRelightAdvancedSettingsRequest,
-    ImageRelightRequest,
-    ImageSkinEnhancerCreativeRequest,
-    ImageSkinEnhancerFaithfulRequest,
-    ImageSkinEnhancerFlexibleRequest,
-    ImageStyleTransferRequest,
-    ImageUpscalerCreativeRequest,
-    ImageUpscalerPrecisionV2Request,
-    InputAdvancedSettings,
-    InputPortraitMode,
-    InputSkinEnhancerMode,
-    TaskResponse,
-)
-from comfy_api_nodes.util import (
-    ApiEndpoint,
-    download_url_to_image_tensor,
-    downscale_image_tensor,
-    get_image_dimensions,
-    get_number_of_images,
-    poll_op,
-    sync_op,
-    upload_images_to_comfyapi,
-    validate_image_aspect_ratio,
-    validate_image_dimensions,
-)
+from comfy_api.latest import IO, ComfyExtension
 
 class MagnificImageUpscalerCreativeNode(IO.ComfyNode):
     @classmethod
@@ -97,111 +69,12 @@ class MagnificImageUpscalerCreativeNode(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["scale_factor", "auto_downscale"]),
-                expr="""
-                (
-                  $ad := widgets.auto_downscale;
-                  $mins := $ad
-                    ? {"2x": 0.172, "4x": 0.343, "8x": 0.515, "16x": 0.515}
-                    : {"2x": 0.172, "4x": 0.343, "8x": 0.515, "16x": 0.844};
-                  $maxs := {"2x": 0.515, "4x": 0.844, "8x": 1.015, "16x": 1.187};
-                  {
-                    "type": "range_usd",
-                    "min_usd": $lookup($mins, widgets.scale_factor),
-                    "max_usd": $lookup($maxs, widgets.scale_factor),
-                    "format": { "approximate": true }
-                  }
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        prompt: str,
-        scale_factor: str,
-        optimized_for: str,
-        creativity: int,
-        hdr: int,
-        resemblance: int,
-        fractality: int,
-        engine: str,
-        auto_downscale: bool,
-    ) -> IO.NodeOutput:
-        if get_number_of_images(image) != 1:
-            raise ValueError("Exactly one input image is required.")
-        validate_image_aspect_ratio(image, (1, 3), (3, 1), strict=False)
-        validate_image_dimensions(image, min_height=160, min_width=160)
-
-        max_output_pixels = 25_300_000
-        height, width = get_image_dimensions(image)
-        requested_scale = int(scale_factor.rstrip("x"))
-        output_pixels = height * width * requested_scale * requested_scale
-
-        if output_pixels > max_output_pixels:
-            if auto_downscale:
-                # Find optimal scale factor that doesn't require >2x downscale.
-                # Server upscales in 2x steps, so aggressive downscaling degrades quality.
-                input_pixels = width * height
-                scale = 2
-                max_input_pixels = max_output_pixels // 4
-                for candidate in [16, 8, 4, 2]:
-                    if candidate > requested_scale:
-                        continue
-                    scale_output_pixels = input_pixels * candidate * candidate
-                    if scale_output_pixels <= max_output_pixels:
-                        scale = candidate
-                        max_input_pixels = None
-                        break
-                    downscale_ratio = math.sqrt(scale_output_pixels / max_output_pixels)
-                    if downscale_ratio <= 2.0:
-                        scale = candidate
-                        max_input_pixels = max_output_pixels // (candidate * candidate)
-                        break
-
-                if max_input_pixels is not None:
-                    image = downscale_image_tensor(image, total_pixels=max_input_pixels)
-                scale_factor = f"{scale}x"
-            else:
-                raise ValueError(
-                    f"Output size ({width * requested_scale}x{height * requested_scale} = {output_pixels:,} pixels) "
-                    f"exceeds maximum allowed size of {max_output_pixels:,} pixels. "
-                    f"Use a smaller input image or lower scale factor."
-                )
-
-        initial_res = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/freepik/v1/ai/image-upscaler", method="POST"),
-            response_model=TaskResponse,
-            data=ImageUpscalerCreativeRequest(
-                image=(await upload_images_to_comfyapi(cls, image, max_images=1, total_pixels=None))[0],
-                scale_factor=scale_factor,
-                optimized_for=optimized_for,
-                creativity=creativity,
-                hdr=hdr,
-                resemblance=resemblance,
-                fractality=fractality,
-                engine=engine,
-                prompt=prompt if prompt else None,
-            ),
-        )
-        final_response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/freepik/v1/ai/image-upscaler/{initial_res.task_id}"),
-            response_model=TaskResponse,
-            status_extractor=lambda x: x.status,
-            poll_interval=10.0,
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(final_response.generated[0]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class MagnificImageUpscalerPreciseV2Node(IO.ComfyNode):
@@ -257,107 +130,12 @@ class MagnificImageUpscalerPreciseV2Node(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["scale_factor"]),
-                expr="""
-                (
-                  $mins := {"2x": 0.172, "4x": 0.343, "8x": 0.515, "16x": 0.844};
-                  $maxs := {"2x": 2.045, "4x": 2.545, "8x": 2.889, "16x": 3.06};
-                  {
-                    "type": "range_usd",
-                    "min_usd": $lookup($mins, widgets.scale_factor),
-                    "max_usd": $lookup($maxs, widgets.scale_factor),
-                    "format": { "approximate": true }
-                  }
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        scale_factor: str,
-        flavor: str,
-        sharpen: int,
-        smart_grain: int,
-        ultra_detail: int,
-        auto_downscale: bool,
-    ) -> IO.NodeOutput:
-        if get_number_of_images(image) != 1:
-            raise ValueError("Exactly one input image is required.")
-        validate_image_aspect_ratio(image, (1, 3), (3, 1), strict=False)
-        validate_image_dimensions(image, min_height=160, min_width=160)
-
-        max_output_dimension = 10060
-        height, width = get_image_dimensions(image)
-        requested_scale = int(scale_factor.strip("x"))
-        output_width = width * requested_scale
-        output_height = height * requested_scale
-
-        if output_width > max_output_dimension or output_height > max_output_dimension:
-            if auto_downscale:
-                # Find optimal scale factor that doesn't require >2x downscale.
-                # Server upscales in 2x steps, so aggressive downscaling degrades quality.
-                max_dim = max(width, height)
-                scale = 2
-                max_input_dim = max_output_dimension // 2
-                scale_ratio = max_input_dim / max_dim
-                max_input_pixels = int(width * height * scale_ratio * scale_ratio)
-                for candidate in [16, 8, 4, 2]:
-                    if candidate > requested_scale:
-                        continue
-                    output_dim = max_dim * candidate
-                    if output_dim <= max_output_dimension:
-                        scale = candidate
-                        max_input_pixels = None
-                        break
-                    downscale_ratio = output_dim / max_output_dimension
-                    if downscale_ratio <= 2.0:
-                        scale = candidate
-                        max_input_dim = max_output_dimension // candidate
-                        scale_ratio = max_input_dim / max_dim
-                        max_input_pixels = int(width * height * scale_ratio * scale_ratio)
-                        break
-
-                if max_input_pixels is not None:
-                    image = downscale_image_tensor(image, total_pixels=max_input_pixels)
-                requested_scale = scale
-            else:
-                raise ValueError(
-                    f"Output dimensions ({output_width}x{output_height}) exceed maximum allowed "
-                    f"resolution of {max_output_dimension}x{max_output_dimension} pixels. "
-                    f"Use a smaller input image or lower scale factor."
-                )
-
-        initial_res = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/freepik/v1/ai/image-upscaler-precision-v2", method="POST"),
-            response_model=TaskResponse,
-            data=ImageUpscalerPrecisionV2Request(
-                image=(await upload_images_to_comfyapi(cls, image, max_images=1, total_pixels=None))[0],
-                scale_factor=requested_scale,
-                flavor=flavor,
-                sharpen=sharpen,
-                smart_grain=smart_grain,
-                ultra_detail=ultra_detail,
-            ),
-        )
-        final_response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/freepik/v1/ai/image-upscaler-precision-v2/{initial_res.task_id}"),
-            response_model=TaskResponse,
-            status_extractor=lambda x: x.status,
-            poll_interval=10.0,
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(final_response.generated[0]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class MagnificImageStyleTransferNode(IO.ComfyNode):
@@ -442,71 +220,12 @@ class MagnificImageStyleTransferNode(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.11}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        reference_image: Input.Image,
-        prompt: str,
-        style_strength: int,
-        structure_strength: int,
-        flavor: str,
-        engine: str,
-        portrait_mode: InputPortraitMode,
-        fixed_generation: bool,
-    ) -> IO.NodeOutput:
-        if get_number_of_images(image) != 1:
-            raise ValueError("Exactly one input image is required.")
-        if get_number_of_images(reference_image) != 1:
-            raise ValueError("Exactly one reference image is required.")
-        validate_image_aspect_ratio(image, (1, 3), (3, 1), strict=False)
-        validate_image_aspect_ratio(reference_image, (1, 3), (3, 1), strict=False)
-        validate_image_dimensions(image, min_height=160, min_width=160)
-        validate_image_dimensions(reference_image, min_height=160, min_width=160)
-
-        is_portrait = portrait_mode["portrait_mode"] == "enabled"
-        portrait_style = portrait_mode.get("portrait_style", "standard")
-        portrait_beautifier = portrait_mode.get("portrait_beautifier", "none")
-
-        uploaded_urls = await upload_images_to_comfyapi(cls, [image, reference_image], max_images=2)
-
-        initial_res = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/freepik/v1/ai/image-style-transfer", method="POST"),
-            response_model=TaskResponse,
-            data=ImageStyleTransferRequest(
-                image=uploaded_urls[0],
-                reference_image=uploaded_urls[1],
-                prompt=prompt if prompt else None,
-                style_strength=style_strength,
-                structure_strength=structure_strength,
-                is_portrait=is_portrait,
-                portrait_style=portrait_style if is_portrait else None,
-                portrait_beautifier=portrait_beautifier if is_portrait and portrait_beautifier != "none" else None,
-                flavor=flavor,
-                engine=engine,
-                fixed_generation=fixed_generation,
-            ),
-        )
-        final_response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/freepik/v1/ai/image-style-transfer/{initial_res.task_id}"),
-            response_model=TaskResponse,
-            status_extractor=lambda x: x.status,
-            poll_interval=10.0,
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(final_response.generated[0]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class MagnificImageRelightNode(IO.ComfyNode):
@@ -670,83 +389,12 @@ class MagnificImageRelightNode(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.11}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        prompt: str,
-        light_transfer_strength: int,
-        style: str,
-        interpolate_from_original: bool,
-        change_background: bool,
-        preserve_details: bool,
-        advanced_settings: InputAdvancedSettings,
-        reference_image: Input.Image | None = None,
-    ) -> IO.NodeOutput:
-        if get_number_of_images(image) != 1:
-            raise ValueError("Exactly one input image is required.")
-        if reference_image is not None and get_number_of_images(reference_image) != 1:
-            raise ValueError("Exactly one reference image is required.")
-        validate_image_aspect_ratio(image, (1, 3), (3, 1), strict=False)
-        validate_image_dimensions(image, min_height=160, min_width=160)
-        if reference_image is not None:
-            validate_image_aspect_ratio(reference_image, (1, 3), (3, 1), strict=False)
-            validate_image_dimensions(reference_image, min_height=160, min_width=160)
-
-        image_url = (await upload_images_to_comfyapi(cls, image, max_images=1))[0]
-        reference_url = None
-        if reference_image is not None:
-            reference_url = (await upload_images_to_comfyapi(cls, reference_image, max_images=1))[0]
-
-        adv_settings = None
-        if advanced_settings["advanced_settings"] == "enabled":
-            adv_settings = ImageRelightAdvancedSettingsRequest(
-                whites=advanced_settings["whites"],
-                blacks=advanced_settings["blacks"],
-                brightness=advanced_settings["brightness"],
-                contrast=advanced_settings["contrast"],
-                saturation=advanced_settings["saturation"],
-                engine=advanced_settings["engine"],
-                transfer_light_a=advanced_settings["transfer_light_a"],
-                transfer_light_b=advanced_settings["transfer_light_b"],
-                fixed_generation=advanced_settings["fixed_generation"],
-            )
-
-        initial_res = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/freepik/v1/ai/image-relight", method="POST"),
-            response_model=TaskResponse,
-            data=ImageRelightRequest(
-                image=image_url,
-                prompt=prompt if prompt else None,
-                transfer_light_from_reference_image=reference_url,
-                light_transfer_strength=light_transfer_strength,
-                interpolate_from_original=interpolate_from_original,
-                change_background=change_background,
-                style=style,
-                preserve_details=preserve_details,
-                advanced_settings=adv_settings,
-            ),
-        )
-        final_response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/freepik/v1/ai/image-relight/{initial_res.task_id}"),
-            response_model=TaskResponse,
-            status_extractor=lambda x: x.status,
-            poll_interval=10.0,
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(final_response.generated[0]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class MagnificImageSkinEnhancerNode(IO.ComfyNode):
@@ -817,77 +465,12 @@ class MagnificImageSkinEnhancerNode(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["mode"]),
-                expr="""
-                (
-                  $rates := {"creative": 0.29, "faithful": 0.37, "flexible": 0.45};
-                  {"type":"usd","usd": $lookup($rates, widgets.mode)}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        sharpen: int,
-        smart_grain: int,
-        mode: InputSkinEnhancerMode,
-    ) -> IO.NodeOutput:
-        if get_number_of_images(image) != 1:
-            raise ValueError("Exactly one input image is required.")
-        validate_image_aspect_ratio(image, (1, 3), (3, 1), strict=False)
-        validate_image_dimensions(image, min_height=160, min_width=160)
-
-        image_url = (await upload_images_to_comfyapi(cls, image, max_images=1, total_pixels=4096 * 4096))[0]
-        selected_mode = mode["mode"]
-
-        if selected_mode == "creative":
-            endpoint = "creative"
-            data = ImageSkinEnhancerCreativeRequest(
-                image=image_url,
-                sharpen=sharpen,
-                smart_grain=smart_grain,
-            )
-        elif selected_mode == "faithful":
-            endpoint = "faithful"
-            data = ImageSkinEnhancerFaithfulRequest(
-                image=image_url,
-                sharpen=sharpen,
-                smart_grain=smart_grain,
-                skin_detail=mode["skin_detail"],
-            )
-        else:  # flexible
-            endpoint = "flexible"
-            data = ImageSkinEnhancerFlexibleRequest(
-                image=image_url,
-                sharpen=sharpen,
-                smart_grain=smart_grain,
-                optimized_for=mode["optimized_for"],
-            )
-
-        initial_res = await sync_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/freepik/v1/ai/skin-enhancer/{endpoint}", method="POST"),
-            response_model=TaskResponse,
-            data=data,
-        )
-        final_response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/freepik/v1/ai/skin-enhancer/{initial_res.task_id}"),
-            response_model=TaskResponse,
-            status_extractor=lambda x: x.status,
-            poll_interval=10.0,
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(final_response.generated[0]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class MagnificExtension(ComfyExtension):

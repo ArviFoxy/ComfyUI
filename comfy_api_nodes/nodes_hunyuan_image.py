@@ -1,68 +1,12 @@
-import math
-import re
-
-import torch
 from typing_extensions import override
 
 from comfy_api.latest import IO, ComfyExtension
-from comfy_api_nodes.apis.hunyuan_image import (
-    HunyuanImageContentItem,
-    HunyuanImageMessage,
-    HunyuanImageRequest,
-    HunyuanImageResponse,
-    HunyuanImageUrl,
-)
-from comfy_api_nodes.util import (
-    ApiEndpoint,
-    download_url_to_image_tensor,
-    sync_op,
-    upload_images_to_comfyapi,
-    validate_string,
-)
 
-GENERATION_PATH = "/proxy/tencent/v1/wand/hunyuan-image/v35-generation"
 HUNYUAN_IMAGE_MODELS = {"hy-image-3.5-preview": "hy-image-v3.5-preview"}
 MAX_INPUT_IMAGES = 5
 ASPECT_RATIOS = ["1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "21:9", "9:21"]
 RESOLUTIONS = {"1K": 1048576, "2K": 4194304, "4K": 16777216}
-AUTO_MAX_AREA = 4194304
-CUSTOM_MAX_AREA = 16777216
-AUTO_MAX_ASPECT = 4
 REFERENCE_DETAIL = {"standard": 1048576, "high": 4194304}
-INPUT_DOWNLOAD_RETRIES = 2
-
-_IMAGE_REF_RE = re.compile(r"@image(?P<idx>\d*)(?!\w)", re.IGNORECASE | re.ASCII)
-_BUSINESS_ERROR_RE = re.compile(r"msg:\s*(?P<msg>.+)$", re.DOTALL)
-
-
-def _resolve_image_refs(prompt: str, total_images: int) -> str:
-    parts = []
-    pos = 0
-    prev_end = -1
-    for match in _IMAGE_REF_RE.finditer(prompt):
-        start = match.start()
-        if start > 0 and start != prev_end and (prompt[start - 1].isalnum() or prompt[start - 1] == "_"):
-            continue
-        idx = int(match.group("idx") or 1)
-        if not 1 <= idx <= total_images:
-            raise ValueError(
-                f"The prompt references @Image{idx}, but only {total_images} reference images "
-                f"are connected (a batched input counts once per image)."
-            )
-        parts.append(prompt[pos:start])
-        parts.append(f"Image {idx}")
-        pos = match.end()
-        prev_end = match.end()
-    parts.append(prompt[pos:])
-    return "".join(parts)
-
-
-def _fit_size(ratio: float, area: int) -> tuple[int, int]:
-    width = math.floor(math.sqrt(area * ratio) / 16) * 16
-    height = round(width / ratio / 16) * 16
-    if width * height > area:
-        height -= 16
-    return width, height
 
 
 def _size_inputs(auto_tooltip: str) -> list[IO.Input]:
@@ -163,87 +107,6 @@ def _edit_model_option(model_name: str) -> IO.DynamicCombo.Option:
     )
 
 
-def _resolve_size(model: dict, reference_image: torch.Tensor | None = None) -> tuple[str | None, int | None]:
-    aspect_ratio = model["aspect_ratio"]
-    if model["resolution"] == "custom":
-        width, height = model["width"], model["height"]
-        if width % 16 or height % 16:
-            raise ValueError(f"Width and height must be multiples of 16; got {width}x{height}.")
-        if width * height > CUSTOM_MAX_AREA:
-            raise ValueError(f"The total pixel area must not exceed 4096x4096; got {width}x{height}.")
-        return f"{width}x{height}", None
-    area = RESOLUTIONS[model["resolution"]]
-    if aspect_ratio != "auto":
-        ratio_width, ratio_height = aspect_ratio.split(":")
-        width, height = _fit_size(int(ratio_width) / int(ratio_height), area)
-    elif reference_image is not None:
-        ratio = reference_image.shape[1] / reference_image.shape[0]
-        width, height = _fit_size(min(max(ratio, 1 / AUTO_MAX_ASPECT), AUTO_MAX_ASPECT), area)
-    elif area > AUTO_MAX_AREA:
-        raise ValueError(
-            "The 'auto' aspect ratio is not available at 4K; choose an aspect ratio or the 'custom' resolution."
-        )
-    else:
-        return None, area
-    return f"{width}x{height}", None
-
-
-def _error_message(response: HunyuanImageResponse) -> str:
-    message = (response.error.message if response.error else None) or "The response contains no image."
-    match = _BUSINESS_ERROR_RE.search(message)
-    return match.group("msg").strip() if match else message
-
-
-async def _generate(
-    cls: type[IO.ComfyNode],
-    model: dict,
-    content: list[HunyuanImageContentItem],
-    size: str | None,
-    generate_max_pixels: int | None,
-    resize_max_pixels: int | None = None,
-) -> torch.Tensor:
-    request = HunyuanImageRequest(
-        model=HUNYUAN_IMAGE_MODELS[model["model"]],
-        messages=[HunyuanImageMessage(content=content)],
-        size=size,
-        generate_max_pixels=generate_max_pixels,
-        resize_max_pixels=resize_max_pixels,
-        seed=model["seed"],
-        logo_add=int(model["watermark"]),
-    )
-    for attempt in range(INPUT_DOWNLOAD_RETRIES + 1):
-        try:
-            response = await sync_op(
-                cls,
-                ApiEndpoint(path=GENERATION_PATH, method="POST"),
-                response_model=HunyuanImageResponse,
-                data=request,
-            )
-            break
-        except Exception as e:
-            if attempt == INPUT_DOWNLOAD_RETRIES or "download image failed" not in str(e):
-                raise
-    image = response.choices[0].delta.image if response.choices and response.choices[0].delta else None
-    if response.error or image is None or not image.url:
-        raise Exception(f"Hunyuan Image generation failed: {_error_message(response)}")
-    return await download_url_to_image_tensor(image.url, cls=cls)
-
-
-def _price_badge() -> IO.PriceBadge:
-    return IO.PriceBadge(
-        depends_on=IO.PriceBadgeDepends(widgets=["model.resolution", "model.width", "model.height"]),
-        expr="""
-        (
-          $resolution := $lookup(widgets, "model.resolution");
-          $upscaled := $resolution = "custom"
-            ? $lookup(widgets, "model.width") * $lookup(widgets, "model.height") > 4194304
-            : $resolution = "4k";
-          {"type":"usd","usd": $upscaled ? 0.04576 : 0.03432}
-        )
-        """,
-    )
-
-
 class HunyuanImageTextToImageApi(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -262,21 +125,12 @@ class HunyuanImageTextToImageApi(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict):
-        validate_string(model["prompt"], min_length=1)
-        size, generate_max_pixels = _resolve_size(model)
-        content = [HunyuanImageContentItem(type="text", text=model["prompt"])]
-        return IO.NodeOutput(await _generate(cls, model, content, size, generate_max_pixels))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HunyuanImageEditApi(IO.ComfyNode):
@@ -298,41 +152,12 @@ class HunyuanImageEditApi(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict):
-        validate_string(model["prompt"], min_length=1)
-        reference_images = [image for key in model["images"] for image in model["images"][key]]
-        if len(reference_images) > MAX_INPUT_IMAGES:
-            raise ValueError(
-                f"A maximum of {MAX_INPUT_IMAGES} reference images is supported; got {len(reference_images)} "
-                f"(a batched input counts once per image)."
-            )
-        size, generate_max_pixels = _resolve_size(model, reference_images[0])
-        max_pixels = REFERENCE_DETAIL[model["reference_detail"]]
-        content = [
-            HunyuanImageContentItem(type="text", text=_resolve_image_refs(model["prompt"], len(reference_images)))
-        ]
-        urls = await upload_images_to_comfyapi(
-            cls,
-            [image[..., :3] for image in reference_images],
-            max_images=MAX_INPUT_IMAGES,
-            mime_type="image/png",
-            wait_label="Uploading reference images",
-            total_pixels=max_pixels,
-        )
-        content.extend(HunyuanImageContentItem(type="image_url", image_url=HunyuanImageUrl(url=url)) for url in urls)
-        return IO.NodeOutput(
-            await _generate(cls, model, content, size, generate_max_pixels, resize_max_pixels=max_pixels)
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HunyuanImageExtension(ComfyExtension):

@@ -1,50 +1,17 @@
-import av
-from pydantic import BaseModel
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
+from comfy_api.latest import IO, ComfyExtension
 from comfy_api_nodes.apis.veed import (
     VEED_DUBBING_ACCENTS,
     VEED_DUBBING_LANGUAGES,
     VEED_DUBBING_PRO_ONLY,
     VEED_DUBBING_STANDARD_ONLY,
-    VeedBackgroundRemovalRequest,
-    VeedCleanAudioRequest,
-    VeedCleanAudioVideoRequest,
-    VeedDubbingRequest,
-    VeedFabricH3Request,
-    VeedFabricRequest,
-    VeedGreenScreenRequest,
-    VeedJob,
-    VeedJobResponse,
-    VeedLipsyncRequest,
-)
-from comfy_api_nodes.util import (
-    ApiEndpoint,
-    audio_bytes_to_audio_input,
-    download_url_as_bytesio,
-    download_url_to_video_output,
-    poll_op,
-    router_op,
-    sync_op,
-    upload_audio_to_comfyapi,
-    upload_image_to_comfyapi,
-    upload_video_to_comfyapi,
-    validate_audio_duration,
-    validate_image_aspect_ratio,
-    validate_image_dimensions,
-    validate_video_duration,
-    video_to_images_and_mask,
 )
 
-VEED_PATH = "/proxy/veed/v1"
 MAX_FABRIC_AUDIO_SECONDS = 300
 MIN_FABRIC_H3_AUDIO_SECONDS = 1
 MAX_FABRIC_H3_AUDIO_SECONDS = 14
-MIN_FABRIC_H3_IMAGE_SIDE = 128
 MAX_LIPSYNC_AUDIO_SECONDS = 600
-MAX_BACKGROUND_REMOVAL_SECONDS = 60
-MAX_CLEAN_AUDIO_SECONDS = 1799
 MAX_DUBBING_SECONDS = 599
 DUBBING_STANDARD_LANGUAGES = [k for k in VEED_DUBBING_LANGUAGES if k not in VEED_DUBBING_PRO_ONLY]
 DUBBING_PRO_SOURCE_LANGUAGES = [k for k in VEED_DUBBING_LANGUAGES if k not in VEED_DUBBING_STANDARD_ONLY]
@@ -52,39 +19,6 @@ DUBBING_PRO_LANGUAGES = sorted(
     [k for k in DUBBING_PRO_SOURCE_LANGUAGES if k not in ("English", "French", "Portuguese", "Spanish")]
     + list(VEED_DUBBING_ACCENTS)
 )
-
-
-async def _run_job(cls: type[IO.ComfyNode], route: str, request: BaseModel) -> VeedJob:
-    submitted = await sync_op(
-        cls,
-        ApiEndpoint(path=f"{VEED_PATH}/{route}", method="POST"),
-        response_model=VeedJobResponse,
-        data=request,
-    )
-    job = (
-        await poll_op(
-            cls,
-            ApiEndpoint(path=f"{VEED_PATH}/{route}/{submitted.data.job_id}"),
-            response_model=VeedJobResponse,
-            status_extractor=lambda r: r.data.status,
-            completed_statuses=["COMPLETED", "FAILED", "CANCELLED"],
-            failed_statuses=[],
-            poll_interval=10.0,
-        )
-    ).data
-    if job.status != "COMPLETED":
-        if job.error and job.error.code == "insufficient_credits":
-            raise ValueError("VEED is temporarily unavailable. Please try again later.")
-        if job.error:
-            raise ValueError(f"VEED job {job.status.lower()} [{job.error.code}]: {job.error.message}")
-        raise ValueError(f"VEED job {job.status.lower()}.")
-    return job
-
-
-async def _upload_audio(cls: type[IO.ComfyNode], audio: Input.Audio) -> str:
-    return await upload_audio_to_comfyapi(
-        cls, audio, container_format="wav", codec_name="pcm_s16le", mime_type="audio/wav"
-    )
 
 
 class VeedFabricNode(IO.ComfyNode):
@@ -125,37 +59,12 @@ class VeedFabricNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model.resolution"]),
-                expr="""
-                {
-                  "type":"usd",
-                  "usd": $lookup(widgets, "model.resolution") = "480p" ? 0.1144 : 0.2145,
-                  "format":{"suffix":"/second"}
-                }
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        validate_audio_duration(model["audio"], max_duration=MAX_FABRIC_AUDIO_SECONDS)
-        job = await _run_job(
-            cls,
-            model["model"],
-            VeedFabricRequest(
-                image_url=await upload_image_to_comfyapi(cls, model["image"], mime_type="image/png"),
-                audio_url=await _upload_audio(cls, model["audio"]),
-                resolution=model["resolution"],
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(job.result.video.url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class VeedFabricH3Node(IO.ComfyNode):
@@ -203,45 +112,12 @@ class VeedFabricH3Node(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["resolution"]),
-                expr="""
-                {
-                  "type":"usd",
-                  "usd": $lookup({"768p": 0.17875, "1080p": 0.286, "2k": 0.3575}, widgets.resolution),
-                  "format":{"suffix":"/second"}
-                }
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls, image: Input.Image, audio: Input.Audio, prompt: str, seed: int, resolution: str
-    ) -> IO.NodeOutput:
-        validate_image_dimensions(image, min_width=MIN_FABRIC_H3_IMAGE_SIDE, min_height=MIN_FABRIC_H3_IMAGE_SIDE)
-        validate_image_aspect_ratio(image, (1, 4), (4, 1), strict=False)
-        validate_audio_duration(
-            audio, min_duration=MIN_FABRIC_H3_AUDIO_SECONDS, max_duration=MAX_FABRIC_H3_AUDIO_SECONDS
-        )
-        response = await router_op(
-            cls,
-            "veed/fabric-h3",
-            response_model=VeedJobResponse,
-            data=VeedFabricH3Request(
-                image_url=await upload_image_to_comfyapi(cls, image, mime_type="image/png"),
-                audio_url=await _upload_audio(cls, audio),
-                prompt=prompt or None,
-                resolution=resolution,
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(response.data.result.video.url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class VeedLipsyncNode(IO.ComfyNode):
@@ -286,27 +162,12 @@ class VeedLipsyncNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(expr="""{"type":"usd","usd":0.1001,"format":{"suffix":"/second"}}"""),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        validate_audio_duration(model["audio"], max_duration=MAX_LIPSYNC_AUDIO_SECONDS)
-        job = await _run_job(
-            cls,
-            model["model"],
-            VeedLipsyncRequest(
-                video_url=await upload_video_to_comfyapi(cls, model["video"]),
-                audio_url=await _upload_audio(cls, model["audio"]),
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(job.result.video.url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 def _segmentation_option(key: str) -> IO.DynamicCombo.Option:
@@ -373,50 +234,12 @@ class VeedRemoveVideoBackgroundNode(IO.ComfyNode):
                     "transparent video; add Invert Mask before Image Composite Masked.",
                 ),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.refine_foreground_edges"]),
-                expr="""
-                (
-                  $unrefined := $lookup(widgets, "model.refine_foreground_edges") = false;
-                  $rate := widgets.model = "fast"
-                    ? ($unrefined ? 0.01144 : 0.01716)
-                    : widgets.model = "green screen"
-                      ? 0.03575
-                      : ($unrefined ? 0.02145 : 0.032175);
-                  {"type":"usd","usd": $rate, "format":{"suffix":"/30 frames"}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        validate_video_duration(model["video"], max_duration=MAX_BACKGROUND_REMOVAL_SECONDS)
-        video_url = await upload_video_to_comfyapi(cls, model["video"])
-        if model["model"] == "green screen":
-            route = "video-background-removal-green-screen"
-            request = VeedGreenScreenRequest(
-                video_url=video_url,
-                output_codec="vp9",
-                spill_suppression_strength=model["spill_suppression_strength"],
-            )
-        else:
-            route = "video-background-removal-fast" if model["model"] == "fast" else "video-background-removal"
-            request = VeedBackgroundRemovalRequest(
-                video_url=video_url,
-                output_codec="vp9",
-                refine_foreground_edges=model["refine_foreground_edges"],
-                subject_is_person=model["subject_is_person"],
-            )
-        job = await _run_job(cls, route, request)
-        video = await download_url_to_video_output(job.result.files[0].url)
-        return IO.NodeOutput(*video_to_images_and_mask(video))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 def _clean_audio_inputs() -> list:
@@ -467,31 +290,12 @@ class VeedCleanAudioNode(IO.ComfyNode):
                 *_clean_audio_inputs(),
             ],
             outputs=[IO.Audio.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(expr="""{"type":"usd","usd":0.017875,"format":{"suffix":"/minute"}}"""),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, audio: Input.Audio, strength: float, loudness: dict) -> IO.NodeOutput:
-        validate_audio_duration(audio, max_duration=MAX_CLEAN_AUDIO_SECONDS)
-        job = await _run_job(
-            cls,
-            "clean-audio",
-            VeedCleanAudioRequest(
-                audio_url=await _upload_audio(cls, audio),
-                strength=strength,
-                normalize_loudness=loudness["loudness"] == "normalize",
-                target_lufs=loudness.get("target_lufs"),
-                output_format="flac",
-            ),
-        )
-        cleaned = await download_url_as_bytesio(job.result.audio.url)
-        return IO.NodeOutput(audio_bytes_to_audio_input(cleaned.getvalue()))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class VeedCleanVideoAudioNode(IO.ComfyNode):
@@ -508,32 +312,12 @@ class VeedCleanVideoAudioNode(IO.ComfyNode):
                 *_clean_audio_inputs(),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(expr="""{"type":"usd","usd":0.017875,"format":{"suffix":"/minute"}}"""),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, video: Input.Video, strength: float, loudness: dict) -> IO.NodeOutput:
-        validate_video_duration(video, max_duration=MAX_CLEAN_AUDIO_SECONDS)
-        with av.open(video.get_stream_source()) as container:
-            if not container.streams.audio:
-                raise ValueError("The video has no audio track to clean.")
-        job = await _run_job(
-            cls,
-            "clean-audio-video",
-            VeedCleanAudioVideoRequest(
-                video_url=await upload_video_to_comfyapi(cls, video),
-                strength=strength,
-                normalize_loudness=loudness["loudness"] == "normalize",
-                target_lufs=loudness.get("target_lufs"),
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(job.result.video.url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 def _dubbing_option(
@@ -588,35 +372,12 @@ class VeedDubbingNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model"]),
-                expr="""{"type":"usd","usd": widgets.model = "pro" ? 0.2574 : 0.1573, "format":{"suffix":"/second"}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        validate_video_duration(model["video"], max_duration=MAX_DUBBING_SECONDS)
-        with av.open(model["video"].get_stream_source()) as container:
-            if not container.streams.audio:
-                raise ValueError("The video has no audio track to dub.")
-        source = model["source_language"]
-        job = await _run_job(
-            cls,
-            "dubbing-pro" if model["model"] == "pro" else "dubbing",
-            VeedDubbingRequest(
-                video_url=await upload_video_to_comfyapi(cls, model["video"]),
-                target_language={**VEED_DUBBING_LANGUAGES, **VEED_DUBBING_ACCENTS}[model["target_language"]],
-                source_language=None if source == "auto" else VEED_DUBBING_LANGUAGES[source],
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(job.result.video.url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class VeedExtension(ComfyExtension):

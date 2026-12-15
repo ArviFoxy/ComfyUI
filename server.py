@@ -40,7 +40,6 @@ from comfy.cli_args import args
 import comfy.utils
 import comfy.model_management
 from comfy_api import feature_flags
-from app.comfy_api_env import get_environment_overrides
 from app.deploy_environment import get_deploy_environment
 import node_helpers
 from comfyui_version import __version__
@@ -60,12 +59,10 @@ if dependencies_available():
     from app.assets.services.preview_rules import preview_fields
     from app.asset_export import AssetExportManager
 
-from app import agent_host
 from app.user_manager import UserManager, user_css_file_response
 from app.model_manager import ModelFileManager
 from app.custom_node_manager import CustomNodeManager
 from app.subgraph_manager import SubgraphManager
-from app import deploy_to_cloud
 from app.node_replace_manager import NodeReplaceManager
 from typing import TYPE_CHECKING, Optional, Union
 from api_server.routes.internal.internal_routes import InternalRoutes
@@ -77,8 +74,6 @@ if TYPE_CHECKING:
 # Import cache control middleware
 from middleware.cache_middleware import cache_control
 
-if args.enable_manager:
-    import comfyui_manager
 
 
 def valid_workflow_metadata(json_data: dict) -> Optional[dict]:
@@ -252,7 +247,8 @@ def create_block_external_middleware():
         else:
             response = await handler(request)
 
-        response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self'; connect-src 'self' data: blob:; frame-src 'self'; object-src 'self';"
+        response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self'; connect-src 'self' data: blob:; frame-src 'self'; object-src 'none'; form-action 'self'; base-uri 'self';"
+        response.headers['X-DNS-Prefetch-Control'] = 'off'
         return response
 
     return block_external_middleware
@@ -269,12 +265,10 @@ class PromptServer():
         self.subgraph_manager = SubgraphManager()
         self.node_replace_manager = NodeReplaceManager()
         self.internal_routes = InternalRoutes(self)
-        self.deploy_to_cloud_routes = deploy_to_cloud.DeployToCloudRoutes(self)
         self.supports = ["custom_nodes_from_web"]
         self.prompt_queue = execution.PromptQueue(self)
         self.loop = loop
         self.messages = asyncio.Queue()
-        self.client_session:Optional[aiohttp.ClientSession] = None
         self.number = 0
 
         middlewares = [cache_control, deprecation_warning]
@@ -286,21 +280,13 @@ class PromptServer():
         else:
             middlewares.append(create_origin_only_middleware())
 
-        if args.offline:
-            middlewares.append(create_block_external_middleware())
-
-        if args.enable_manager:
-            middlewares.append(comfyui_manager.create_middleware())
+        middlewares.append(create_block_external_middleware())
 
         max_upload_size = round(args.max_upload_size * 1024 * 1024)
         self.app = web.Application(client_max_size=max_upload_size, middlewares=middlewares)
         self.sockets = dict()
         self.sockets_metadata = dict()
-        self.web_root = (
-            FrontendManager.init_frontend(args.front_end_version)
-            if args.front_end_root is None
-            else args.front_end_root
-        )
+        self.web_root = args.front_end_root or FrontendManager.default_frontend_path()
         logging.info(f"[Prompt Server] web root: {self.web_root}")
         self.asset_manager.register_routes(self.app, self.user_manager)
         self.asset_manager.set_event_sink(self.send_sync)
@@ -829,9 +815,6 @@ class PromptServer():
         @routes.get("/features")
         async def get_features(request):
             features = feature_flags.get_server_features()
-            overrides = get_environment_overrides()
-            if overrides:
-                features.update(overrides)
             return web.json_response(features)
 
         @routes.get("/default_workflow")
@@ -1227,12 +1210,9 @@ class PromptServer():
                     sensitive = {}
                     for sensitive_val in execution.SENSITIVE_EXTRA_DATA_KEYS:
                         if sensitive_val in extra_data:
-                            sensitive[sensitive_val] = extra_data.pop(sensitive_val)
+                            extra_data.pop(sensitive_val)
                     extra_data["create_time"] = int(time.time() * 1000)  # timestamp in milliseconds
                     self.prompt_queue.put((number, prompt_id, prompt, extra_data, outputs_to_execute, sensitive))
-                    # The frontend can queue with an empty client_id before its socket id arrives.
-                    if not json_data.get("client_id") and extra_data.get("comfy_usage_source") != "comfyui-frontend":
-                        deploy_to_cloud.mark_used_headlessly()
                     response = {"prompt_id": prompt_id, "number": number, "node_errors": valid[3]}
                     return web.json_response(response)
                 else:
@@ -1317,21 +1297,7 @@ class PromptServer():
 
             return web.Response(status=200)
 
-    async def setup(self):
-        timeout = aiohttp.ClientTimeout(total=None) # no timeout
-        self.client_session = aiohttp.ClientSession(timeout=timeout)
-
     def add_routes(self):
-        # The comfy-agent host mounts its own /api/agent and /api/workflows
-        # routes (the proxy + trust boundary now live in the wheel). Do it before
-        # the '/' static catch-all below so those prefixes win, and before the
-        # router freezes in start_multi_address().
-        if args.enable_agent:
-            agent_host.register(self.app)
-            agent_host.check_frontend(
-                FrontendManager.served_version(self.web_root), args.front_end_version, args.front_end_root,
-                bundled=FrontendManager.serves_bundled(self.web_root),
-            )
         self.user_manager.add_routes(self.routes)
         self.model_file_manager.add_routes(self.routes)
         self.custom_node_manager.add_routes(self.routes, self.app, nodes.LOADED_MODULE_DIRS.items())
@@ -1352,9 +1318,6 @@ class PromptServer():
                 api_routes.route(route.method, "/api" + route.path)(route.handler, **route.kwargs)
         self.app.add_routes(api_routes)
         self.app.add_routes(self.routes)
-        # Registered after the /api duplication above, so these exist only under /api.
-        self.deploy_to_cloud_routes.add_routes(self.app)
-
         # Add routes from web extensions.
         for name, dir in nodes.EXTENSION_WEB_DIRS.items():
             self.app.add_routes([web.static('/extensions/' + name, dir)])

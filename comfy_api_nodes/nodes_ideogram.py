@@ -1,41 +1,5 @@
-import math
-import re
-from io import BytesIO
 from typing_extensions import override
-from comfy.utils import common_upscale
 from comfy_api.latest import IO, ComfyExtension
-from PIL import Image
-import numpy as np
-import torch
-from comfy_api_nodes.apis.ideogram import (
-    Ideogram45Request,
-    IdeogramGenerateResponse,
-    IdeogramPImageRequest,
-    IdeogramV3Request,
-    IdeogramV3EditRequest,
-    IdeogramV4Request,
-    IdeogramVectorGenerateRequest,
-    IdeogramVectorGenerationResponse,
-    IdeogramVectorizeRequest,
-    IdeogramVectorSubmitResponse,
-)
-from comfy_api_nodes.util import (
-    ApiEndpoint,
-    bytesio_to_image_tensor,
-    download_url_as_bytesio,
-    download_url_to_image_tensor,
-    downscale_image_tensor,
-    downscale_image_tensor_by_max_side,
-    downscale_image_tensor_by_max_sides,
-    pil_to_bytesio,
-    poll_op,
-    resize_mask_to_image,
-    sync_op,
-    tensor_to_bytesio,
-    tensor_to_pil,
-    validate_string,
-)
-from comfy_extras.nodes_images import SVG
 
 
 V3_RATIO_MAP = {
@@ -129,13 +93,8 @@ V3_RESOLUTIONS= [
     "1536x640"
 ]
 
-IDEOGRAM_45_GENERATE_PATH = "/proxy/ideogram/v2/image/generate/ideogram-4-5"
-IDEOGRAM_45_PRECISE_EDIT_PATH = "/proxy/ideogram/v2/image/precise-edit/ideogram-4-5"
 IDEOGRAM_45_MAX_IMAGES = 5
-IDEOGRAM_45_MAX_PIXELS = 4194304
 IDEOGRAM_45_MAX_SIDE = 4608
-IDEOGRAM_45_MAX_SOURCE_PIXELS = 67108864
-IDEOGRAM_45_MAX_UPLOAD_BYTES = 50000000
 IDEOGRAM_45_SIZES = [
     "(2K) 2048x2048 (1:1)",
     "(2K) 1440x2880 (1:2)",
@@ -177,11 +136,7 @@ IDEOGRAM_45_SIZES = [
 IDEOGRAM_45_EDIT_SIZES = [
     s for s in IDEOGRAM_45_SIZES if all(int(v) % 32 == 0 for v in s.split(" ")[1].split("x"))
 ]
-IDEOGRAM_46_GENERATE_PATH = "/proxy/ideogram/v2/image/generate/ideogram-4-6"
-IDEOGRAM_46_PRECISE_EDIT_PATH = "/proxy/ideogram/v2/image/precise-edit/ideogram-4-6"
-IDEOGRAM_46_MAX_PIXELS = 16777216
 IDEOGRAM_46_MAX_SIDE = 8192
-IDEOGRAM_46_VERY_LOW_MAX_PIXELS = 4194304
 IDEOGRAM_46_SIZES = [
     "(1K) 1024x1024 (1:1)",
     "(1K) 896x1120 (4:5)",
@@ -235,35 +190,10 @@ IDEOGRAM_46_SIZES = [
     "(4K) 2048x6144 (1:3)",
     "(4K) 6144x2048 (3:1)",
 ]
-IDEOGRAM_VECTOR_GENERATE_PATH = "/proxy/ideogram/v2/svg/generate/ideogram-vector-1"
-IDEOGRAM_VECTOR_VECTORIZE_PATH = "/proxy/ideogram/v2/svg/vectorize/ideogram-vector-1"
 IDEOGRAM_VECTOR_MODELS = ["ideogram-vector-1"]
-IDEOGRAM_VECTOR_MAX_SIDE = 2048
 IDEOGRAM_VECTOR_ASPECT_RATIOS = [
     "auto", "1:3", "1:2", "9:16", "10:16", "2:3", "3:4", "4:5", "1:1", "5:4", "4:3", "3:2", "16:10", "16:9", "2:1", "3:1",
 ]
-_IMAGE_REF_RE = re.compile(r"@image(?P<idx>\d*)(?!\w)", re.IGNORECASE | re.ASCII)
-
-
-async def download_and_process_images(image_urls):
-    """Helper function to download and process multiple images from URLs"""
-
-    # Initialize list to store image tensors
-    image_tensors = []
-
-    for image_url in image_urls:
-        # Using functions from apinode_utils.py to handle downloading and processing
-        image_bytesio = await download_url_as_bytesio(image_url)  # Download image content to BytesIO
-        img_tensor = bytesio_to_image_tensor(image_bytesio, mode="RGB")  # Convert to torch.Tensor with RGB mode
-        image_tensors.append(img_tensor)
-
-    # Stack tensors to match (N, width, height, channels)
-    if image_tensors:
-        stacked_tensors = torch.cat(image_tensors, dim=0)
-    else:
-        raise Exception("No valid images were processed")
-
-    return stacked_tensors
 
 
 class IdeogramV3(IO.ComfyNode):
@@ -357,190 +287,12 @@ class IdeogramV3(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["rendering_speed", "num_images"], inputs=["character_image"]),
-                expr="""
-                (
-                  $n := widgets.num_images;
-                  $speed := widgets.rendering_speed;
-                  $hasChar := inputs.character_image.connected;
-                  $base :=
-                    $contains($speed,"quality") ? ($hasChar ? 0.286 : 0.1287) :
-                    $contains($speed,"default") ? ($hasChar ? 0.2145 : 0.0858) :
-                    $contains($speed,"turbo") ? ($hasChar ? 0.143 : 0.0429) :
-                    0.0858;
-                  {"type":"usd","usd": $round($base * $n, 2)}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt,
-        image=None,
-        mask=None,
-        resolution="Auto",
-        aspect_ratio="1:1",
-        magic_prompt_option="AUTO",
-        seed=0,
-        num_images=1,
-        rendering_speed="DEFAULT",
-        character_image=None,
-        character_mask=None,
-    ):
-        if rendering_speed == "BALANCED":  # for backward compatibility
-            rendering_speed = "DEFAULT"
-
-        character_img_binary = None
-        character_mask_binary = None
-
-        if character_image is not None:
-            input_tensor = character_image.squeeze().cpu()
-            if character_mask is not None:
-                character_mask = resize_mask_to_image(character_mask, character_image, allow_gradient=False)
-                character_mask = 1.0 - character_mask
-                if character_mask.shape[1:] != character_image.shape[1:-1]:
-                    raise Exception("Character mask and image must be the same size")
-
-                mask_np = (character_mask.squeeze().cpu().numpy() * 255).astype(np.uint8)
-                mask_img = Image.fromarray(mask_np)
-                mask_byte_arr = BytesIO()
-                mask_img.save(mask_byte_arr, format="PNG")
-                mask_byte_arr.seek(0)
-                character_mask_binary = mask_byte_arr
-                character_mask_binary.name = "mask.png"
-
-            img_np = (input_tensor.numpy() * 255).astype(np.uint8)
-            img = Image.fromarray(img_np)
-            img_byte_arr = BytesIO()
-            img.save(img_byte_arr, format="PNG")
-            img_byte_arr.seek(0)
-            character_img_binary = img_byte_arr
-            character_img_binary.name = "image.png"
-        elif character_mask is not None:
-            raise Exception("Character mask requires character image to be present")
-
-        # Check if both image and mask are provided for editing mode
-        if image is not None and mask is not None:
-            # Process image and mask
-            input_tensor = image.squeeze().cpu()
-            # Resize mask to match image dimension
-            mask = resize_mask_to_image(mask, image, allow_gradient=False)
-            # Invert mask, as Ideogram API will edit black areas instead of white areas (opposite of convention).
-            mask = 1.0 - mask
-
-            # Validate mask dimensions match image
-            if mask.shape[1:] != image.shape[1:-1]:
-                raise Exception("Mask and Image must be the same size")
-
-            # Process image
-            img_np = (input_tensor.numpy() * 255).astype(np.uint8)
-            img = Image.fromarray(img_np)
-            img_byte_arr = BytesIO()
-            img.save(img_byte_arr, format="PNG")
-            img_byte_arr.seek(0)
-            img_binary = img_byte_arr
-            img_binary.name = "image.png"
-
-            # Process mask - white areas will be replaced
-            mask_np = (mask.squeeze().cpu().numpy() * 255).astype(np.uint8)
-            mask_img = Image.fromarray(mask_np)
-            mask_byte_arr = BytesIO()
-            mask_img.save(mask_byte_arr, format="PNG")
-            mask_byte_arr.seek(0)
-            mask_binary = mask_byte_arr
-            mask_binary.name = "mask.png"
-
-            # Create edit request
-            edit_request = IdeogramV3EditRequest(
-                prompt=prompt,
-                rendering_speed=rendering_speed,
-            )
-
-            # Add optional parameters
-            if magic_prompt_option != "AUTO":
-                edit_request.magic_prompt = magic_prompt_option
-            if seed != 0:
-                edit_request.seed = seed
-            if num_images > 1:
-                edit_request.num_images = num_images
-
-            files = {
-                "image": img_binary,
-                "mask": mask_binary,
-            }
-            if character_img_binary:
-                files["character_reference_images"] = character_img_binary
-            if character_mask_binary:
-                files["character_mask_binary"] = character_mask_binary
-
-            response = await sync_op(
-                cls,
-                ApiEndpoint(path="/proxy/ideogram/ideogram-v3/edit", method="POST"),
-                response_model=IdeogramGenerateResponse,
-                data=edit_request,
-                files=files,
-                content_type="multipart/form-data",
-            )
-
-        elif image is not None or mask is not None:
-            # If only one of image or mask is provided, raise an error
-            raise Exception("Ideogram V3 image editing requires both an image AND a mask")
-        else:
-            # Create generation request
-            gen_request = IdeogramV3Request(
-                prompt=prompt,
-                rendering_speed=rendering_speed,
-            )
-
-            # Handle resolution vs aspect ratio
-            if resolution != "Auto":
-                gen_request.resolution = resolution
-            elif aspect_ratio != "1:1":
-                v3_aspect = V3_RATIO_MAP.get(aspect_ratio)
-                if v3_aspect:
-                    gen_request.aspect_ratio = v3_aspect
-
-            # Add optional parameters
-            if magic_prompt_option != "AUTO":
-                gen_request.magic_prompt = magic_prompt_option
-            if seed != 0:
-                gen_request.seed = seed
-            if num_images > 1:
-                gen_request.num_images = num_images
-
-            files = {}
-            if character_img_binary:
-                files["character_reference_images"] = character_img_binary
-            if character_mask_binary:
-                files["character_mask_binary"] = character_mask_binary
-            if files:
-                gen_request.style_type = "AUTO"
-
-            response = await sync_op(
-                cls,
-                endpoint=ApiEndpoint(path="/proxy/ideogram/ideogram-v3/generate", method="POST"),
-                response_model=IdeogramGenerateResponse,
-                data=gen_request,
-                files=files if files else None,
-                content_type="multipart/form-data",
-            )
-
-        if not response.data or len(response.data) == 0:
-            raise Exception("No images were generated in the response")
-
-        image_urls = [image_data.url for image_data in response.data if image_data.url]
-        if not image_urls:
-            raise Exception("No image URLs were generated in the response")
-        return IO.NodeOutput(await download_and_process_images(image_urls))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class IdeogramV4(IO.ComfyNode):
@@ -606,53 +358,12 @@ class IdeogramV4(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["rendering_speed"]),
-                expr="""
-                (
-                  $speed := widgets.rendering_speed;
-                  $price :=
-                    $contains($speed,"turbo") ? 0.0429 :
-                    $contains($speed,"quality") ? 0.143 :
-                    0.0858;
-                  {"type":"usd","usd": $price}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        resolution: str,
-        rendering_speed: str,
-        seed: int,
-    ):
-        validate_string(prompt, strip_whitespace=True, min_length=1)
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/ideogram/ideogram-v4/generate", method="POST"),
-            response_model=IdeogramGenerateResponse,
-            data=IdeogramV4Request(
-                text_prompt=prompt,
-                resolution=resolution.split(" ")[0] if resolution != "Auto" else None,
-                rendering_speed=rendering_speed,
-            ),
-        )
-
-        if not response.data or len(response.data) == 0:
-            raise Exception("No images were generated in the response")
-        image_urls = [image_data.url for image_data in response.data if image_data.url]
-        if not image_urls:
-            raise Exception("No image URLs were generated in the response")
-        return IO.NodeOutput(await download_and_process_images(image_urls))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class IdeogramPImage(IO.ComfyNode):
@@ -732,204 +443,12 @@ class IdeogramPImage(IO.ComfyNode):
                             "reproduce this image.",
                 ),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["quality", "resolution"]),
-                expr="""
-                (
-                  $q := widgets.quality;
-                  $is2k := $contains(widgets.resolution, "2k");
-                  $usd :=
-                    $contains($q, "very_low") ? ($is2k ? 0.00858 : 0.00429) :
-                    $contains($q, "high")     ? ($is2k ? 0.0429  : 0.02145) :
-                    $contains($q, "medium")   ? ($is2k ? 0.0286  : 0.0143)  :
-                                                ($is2k ? 0.02145 : 0.010725);
-                  {"type": "usd", "usd": $usd}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        quality: str = "MEDIUM",
-        resolution: str = "1K",
-        aspect_ratio: str = "1:1",
-        prompt_upsampling: str = "AUTO",
-        seed: int = 42,
-    ):
-        validate_string(prompt, strip_whitespace=True, min_length=1)
-        request = IdeogramPImageRequest(
-            prompt=prompt,
-            quality=quality,
-            resolution=resolution,
-            aspect_ratio=V3_RATIO_MAP[aspect_ratio],
-            prompt_upsampling=prompt_upsampling,
-            seed=seed,
-        )
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/ideogram/text-to-image/p-image-ideogram", method="POST"),
-            response_model=IdeogramGenerateResponse,
-            data=request,
-        )
-        if not response.data:
-            raise Exception("No images were generated in the response")
-        image_urls = [image_data.url for image_data in response.data if image_data.url]
-        if not image_urls:
-            if any(image_data.is_image_safe is False for image_data in response.data):
-                raise Exception(
-                    "The generation was blocked by Ideogram's content safety filter. "
-                    "Adjust the prompt and try again."
-                )
-            raise Exception("No image URLs were generated in the response")
-        return IO.NodeOutput(
-            await download_and_process_images(image_urls),
-            response.data[0].prompt or prompt,
-        )
-
-
-def _resolve_image_refs(prompt: str, total_images: int) -> str:
-    parts = []
-    pos = 0
-    prev_end = -1
-    for match in _IMAGE_REF_RE.finditer(prompt):
-        start = match.start()
-        if start > 0 and start != prev_end and prompt[start - 1].isascii() and (prompt[start - 1].isalnum() or prompt[start - 1] == "_"):
-            continue
-        idx = int(match.group("idx") or 1)
-        if not 1 <= idx <= total_images:
-            raise ValueError(
-                f"The prompt references @Image{idx}, but only {total_images} images "
-                f"are connected (a batched input counts once per image)."
-            )
-        parts.append(prompt[pos:start])
-        parts.append(f"image {idx}")
-        pos = match.end()
-        prev_end = match.end()
-    parts.append(prompt[pos:])
-    return "".join(parts)
-
-
-def _ideogram_45_images(model: dict, check_first_aspect: bool) -> list[torch.Tensor]:
-    images = [image for key in model["images"] for image in model["images"][key]]
-    if len(images) > IDEOGRAM_45_MAX_IMAGES:
-        raise ValueError(
-            f"A maximum of {IDEOGRAM_45_MAX_IMAGES} images is supported; got {len(images)} "
-            f"(a batched input counts once per image)."
-        )
-    for i, image in enumerate(images, start=1):
-        if i == 1 and not check_first_aspect:
-            continue
-        height, width = image.shape[0], image.shape[1]
-        if max(width, height) > 6 * min(width, height):
-            raise ValueError(f"Image {i} is {width}x{height}; its aspect ratio must be between 1:6 and 6:1.")
-    return images
-
-
-def _ideogram_45_image_file(image: torch.Tensor) -> BytesIO:
-    image = image.unsqueeze(0)
-    height, width = image.shape[1], image.shape[2]
-    scale = min(1.0, IDEOGRAM_45_MAX_SIDE / max(width, height), math.sqrt(IDEOGRAM_45_MAX_PIXELS / (width * height)))
-    while True:
-        new_width, new_height = max(1, round(width * scale)), max(1, round(height * scale))
-        if math.ceil(new_width / 32) * math.ceil(new_height / 32) * 1024 <= IDEOGRAM_45_MAX_PIXELS:
-            break
-        scale *= 0.995
-    if (new_width, new_height) != (width, height):
-        image = common_upscale(image.movedim(-1, 1), new_width, new_height, "lanczos", "disabled").movedim(1, -1)
-    return tensor_to_bytesio(image, total_pixels=None, mime_type="image/png")
-
-
-def _ideogram_46_fit(image: torch.Tensor) -> torch.Tensor:
-    image = downscale_image_tensor_by_max_sides(
-        image.unsqueeze(0), max_long_side=IDEOGRAM_46_MAX_SIDE, max_short_side=IDEOGRAM_46_MAX_SIDE
-    )
-    return downscale_image_tensor(image, total_pixels=IDEOGRAM_46_MAX_PIXELS)[0]
-
-
-def _ideogram_45_full_size_file(image: torch.Tensor, max_bytes: int) -> tuple[str, BytesIO, str]:
-    pil_image = tensor_to_pil(image, total_pixels=None)
-    file = pil_to_bytesio(pil_image, mime_type="image/png")
-    if file.getbuffer().nbytes <= max_bytes:
-        return "image_1.png", file, "image/png"
-    file = BytesIO()
-    pil_image.convert("RGB").save(file, format="JPEG", quality=95)
-    if file.getbuffer().nbytes > max_bytes:
-        raise ValueError(
-            "The images exceed Ideogram's 50 MB upload limit even with image 1 as JPEG; use fewer reference images."
-        )
-    file.seek(0)
-    return "image_1.jpg", file, "image/jpeg"
-
-
-def _ideogram_45_mask_file(mask: torch.Tensor, image: torch.Tensor) -> BytesIO:
-    mask = mask.reshape(-1, mask.shape[-2], mask.shape[-1])[:1]
-    keep = (resize_mask_to_image(mask, image.unsqueeze(0))[0] <= 0.5).cpu().numpy()
-    if keep.all() or not keep.any():
-        raise ValueError("The mask must mark both an area to edit (white) and an area to keep (black).")
-    file = BytesIO()
-    Image.fromarray(keep.astype(np.uint8) * 255).save(file, format="PNG")
-    file.seek(0)
-    return file
-
-
-def _ideogram_45_min_span(start: int, end: int, size: int, min_span: int) -> tuple[int, int]:
-    if end - start >= min_span:
-        return start, end
-    start = min(max(0, (start + end - min_span) // 2), max(0, size - min_span))
-    return start, min(size, start + min_span)
-
-
-def _ideogram_45_region(bboxes, width: int, height: int, max_pixels: int, max_side: int) -> str:
-    if isinstance(bboxes, dict):
-        boxes = [bboxes]
-    elif bboxes and isinstance(bboxes[0], list):
-        boxes = bboxes[0]
-    else:
-        boxes = bboxes
-    if not boxes:
-        raise ValueError("The context_window_bboxes input contains no bounding box.")
-    x0 = max(0, min(round(b["x"]) for b in boxes))
-    y0 = max(0, min(round(b["y"]) for b in boxes))
-    x1 = min(width, max(round(b["x"] + b["width"]) for b in boxes))
-    y1 = min(height, max(round(b["y"] + b["height"]) for b in boxes))
-    if x1 <= x0 or y1 <= y0:
-        raise ValueError(f"The bounding boxes lie outside image 1 ({width}x{height}).")
-    x0, x1 = _ideogram_45_min_span(x0, x1, width, 256)
-    y0, y1 = _ideogram_45_min_span(y0, y1, height, 256)
-    x0, x1 = _ideogram_45_min_span(x0, x1, width, math.ceil((y1 - y0) / 6))
-    y0, y1 = _ideogram_45_min_span(y0, y1, height, math.ceil((x1 - x0) / 6))
-    w, h = x1 - x0, y1 - y0
-    if max(w, h) > max_side or math.ceil(w / 32) * math.ceil(h / 32) * 1024 > max_pixels:
-        side = math.isqrt(max_pixels)
-        raise ValueError(
-            f"Region {w}x{h} is too large; each side can be up to {max_side} pixels and the area "
-            f"up to that of {side}x{side}."
-        )
-    if max(w, h) > 6 * min(w, h):
-        raise ValueError(f"Region {w}x{h} exceeds the maximum aspect ratio of 6:1.")
-    return f"{y0},{x0},{y1},{x1}"
-
-
-async def _ideogram_45_output(cls: type[IO.ComfyNode], response: IdeogramGenerateResponse) -> torch.Tensor:
-    data = response.data or []
-    urls = [item.url for item in data if item.url]
-    if not urls:
-        if any(item.is_image_safe is False for item in data):
-            raise Exception(
-                "The result was blocked by Ideogram's content safety filter. "
-                "Adjust the prompt or images and try again."
-            )
-        raise Exception("No images were generated in the response")
-    return torch.cat([await download_url_to_image_tensor(url, cls=cls) for url in urls])
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 def _ideogram_45_quality_input(options: list[str]) -> IO.Combo.Input:
@@ -1126,98 +645,6 @@ def _ideogram_46_precise_edit_inputs() -> list:
     ]
 
 
-def _ideogram_46_size(model: dict) -> str | None:
-    size = model["size"]
-    if size == "auto":
-        return None
-    if size == "source":
-        return size
-    if size == "custom":
-        width, height = model["width"], model["height"]
-        if width * height > IDEOGRAM_46_MAX_PIXELS:
-            raise ValueError(
-                f"Custom size {width}x{height} exceeds the maximum of {IDEOGRAM_46_MAX_PIXELS} pixels (4096x4096)."
-            )
-        if max(width, height) > 6 * min(width, height):
-            raise ValueError(f"Custom size {width}x{height} exceeds the maximum aspect ratio of 6:1.")
-    else:
-        width, height = (int(v) for v in size.split(" ")[1].split("x"))
-    if model["quality"] == "very_low" and width * height > IDEOGRAM_46_VERY_LOW_MAX_PIXELS:
-        raise ValueError(
-            f"Quality 'very_low' supports sizes up to {IDEOGRAM_46_VERY_LOW_MAX_PIXELS} pixels (2048x2048); "
-            f"choose a smaller size or a higher quality."
-        )
-    return f"{width}x{height}"
-
-
-def _ideogram_text_to_image_price_badge() -> IO.PriceBadge:
-    return IO.PriceBadge(
-        depends_on=IO.PriceBadgeDepends(
-            widgets=["model", "model.quality", "model.size", "model.width", "model.height"]
-        ),
-        expr="""
-        (
-          $q := $lookup(widgets, "model.quality");
-          widgets.model = "ideogram-4.6" ? (
-            $s := $lookup(widgets, "model.size");
-            $big := $s = "custom"
-              ? $lookup(widgets, "model.width") * $lookup(widgets, "model.height") > 4194304
-              : $contains($string($s), "(4k)");
-            {"type": "usd", "usd": $q = "very_low" ? 0.01144
-              : $q = "low" ? ($big ? 0.0858 : 0.0429)
-              : $q = "high" ? ($big ? 0.286 : 0.143)
-              : ($big ? 0.1716 : 0.0858)}
-          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.286 : 0.0858}
-        )
-        """,
-    )
-
-
-def _ideogram_edit_price_badge() -> IO.PriceBadge:
-    return IO.PriceBadge(
-        depends_on=IO.PriceBadgeDepends(
-            widgets=["model", "model.quality", "model.size", "model.width", "model.height"]
-        ),
-        expr="""
-        (
-          $q := $lookup(widgets, "model.quality");
-          widgets.model = "ideogram-4.6" ? (
-            $s := $lookup(widgets, "model.size");
-            $p := $q = "very_low" ? [0.01144, 0.01144]
-              : $q = "low" ? [0.0429, 0.0858]
-              : $q = "high" ? [0.3146, 0.858]
-              : [0.0858, 0.286];
-            $s = "source" and $q != "very_low"
-              ? {"type": "range_usd", "min_usd": $p[0], "max_usd": $p[1]}
-              : {"type": "usd", "usd": (
-                  $s = "custom"
-                    ? $lookup(widgets, "model.width") * $lookup(widgets, "model.height") > 4194304
-                    : $contains($string($s), "(4k)")
-                ) ? $p[1] : $p[0]}
-          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.286 : 0.0858}
-        )
-        """,
-    )
-
-
-def _ideogram_precise_edit_price_badge() -> IO.PriceBadge:
-    return IO.PriceBadge(
-        depends_on=IO.PriceBadgeDepends(widgets=["model", "model.quality"]),
-        expr="""
-        (
-          $q := $lookup(widgets, "model.quality");
-          widgets.model = "ideogram-4.6" ? (
-            $q = "very_low" ? {"type": "usd", "usd": 0.01144} : {
-              "type": "range_usd",
-              "min_usd": $q = "low" ? 0.0429 : $q = "high" ? 0.3146 : 0.0858,
-              "max_usd": $q = "low" ? 0.0858 : $q = "high" ? 0.858 : 0.286
-            }
-          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.286 : 0.0858}
-        )
-        """,
-    )
-
-
 def _ideogram_text_to_image_prompt_input() -> IO.String.Input:
     return IO.String.Input(
         "prompt",
@@ -1244,24 +671,6 @@ def _ideogram_text_to_image_seed_input() -> IO.Int.Input:
         "rewritten on every run; to reproduce an image, reuse its final_prompt with magic_prompt set to 'off' "
         "and the same seed."
     )
-
-
-def _ideogram_45_size(model: dict) -> str | None:
-    size = model["size"]
-    if size == "custom":
-        width, height = model["width"], model["height"]
-        if width * height > IDEOGRAM_45_MAX_PIXELS:
-            raise ValueError(
-                f"Custom size {width}x{height} exceeds the maximum of {IDEOGRAM_45_MAX_PIXELS} pixels (2048x2048)."
-            )
-        if max(width, height) > 6 * min(width, height):
-            raise ValueError(f"Custom size {width}x{height} exceeds the maximum aspect ratio of 6:1.")
-        return f"{width}x{height}"
-    if size == "auto":
-        return None
-    if size == "source":
-        return size
-    return size.split(" ")[1]
 
 
 class IdeogramTextToImageApi(IO.ComfyNode):
@@ -1320,41 +729,12 @@ class IdeogramTextToImageApi(IO.ComfyNode):
                     "magic_prompt set to 'off' and the same seed to reproduce the image.",
                 ),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_ideogram_text_to_image_price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict):
-        validate_string(model["prompt"], strip_whitespace=True, min_length=1, max_length=10000)
-        if model["model"] == "ideogram-4.6":
-            path = IDEOGRAM_46_GENERATE_PATH
-            size = _ideogram_46_size(model)
-            background = model["background"]
-        else:
-            path = IDEOGRAM_45_GENERATE_PATH
-            size = None if model["size"] == "auto" else model["size"].split(" ")[1]
-            background = None
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path=path, method="POST"),
-            response_model=IdeogramGenerateResponse,
-            data=Ideogram45Request(
-                prompt=model["prompt"],
-                quality=model["quality"],
-                seed=model["seed"],
-                size=size,
-                magic_prompt=model["magic_prompt"],
-                background=background,
-            ),
-        )
-        image = await _ideogram_45_output(cls, response)
-        return IO.NodeOutput(image, response.data[0].prompt or model["prompt"])
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class IdeogramEditApi(IO.ComfyNode):
@@ -1382,46 +762,12 @@ class IdeogramEditApi(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_ideogram_edit_price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict):
-        validate_string(model["prompt"], strip_whitespace=True, min_length=1, max_length=10000)
-        images = _ideogram_45_images(model, check_first_aspect=True)
-        is_46 = model["model"] == "ideogram-4.6"
-        size = _ideogram_46_size(model) if is_46 else _ideogram_45_size(model)
-        prompt = _resolve_image_refs(model["prompt"], len(images))
-        refs = [
-            ("images", (f"image_{i}.png", _ideogram_45_image_file(image), "image/png"))
-            for i, image in enumerate(images[1:], start=2)
-        ]
-        if is_46:
-            budget = IDEOGRAM_45_MAX_UPLOAD_BYTES - sum(f.getbuffer().nbytes for _, (_, f, _) in refs)
-            image_file = _ideogram_45_full_size_file(_ideogram_46_fit(images[0]), budget)
-        else:
-            image_file = ("image_1.png", _ideogram_45_image_file(images[0]), "image/png")
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path=IDEOGRAM_46_GENERATE_PATH if is_46 else IDEOGRAM_45_GENERATE_PATH, method="POST"),
-            response_model=IdeogramGenerateResponse,
-            data=Ideogram45Request(
-                prompt=prompt,
-                quality=model["quality"],
-                seed=model["seed"],
-                size=size,
-                background=model["background"] if is_46 else None,
-            ),
-            files=[("images", image_file), *refs],
-            content_type="multipart/form-data",
-        )
-        return IO.NodeOutput(await _ideogram_45_output(cls, response))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class IdeogramPreciseEditApi(IO.ComfyNode):
@@ -1452,99 +798,12 @@ class IdeogramPreciseEditApi(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_ideogram_precise_edit_price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict):
-        validate_string(model["prompt"], strip_whitespace=True, min_length=1, max_length=10000)
-        is_46 = model["model"] == "ideogram-4.6"
-        context_window = model.get("context_window") or "none"
-        if is_46:
-            mask = model.get("mask")
-            windowed = context_window == "custom" or (context_window == "auto" and mask is not None)
-        else:
-            mask = model.get("context_window_mask") if context_window == "auto" else None
-            windowed = context_window != "none"
-        images = _ideogram_45_images(model, check_first_aspect=not windowed)
-        prompt = _resolve_image_refs(model["prompt"], len(images))
-        image = images[0]
-        height, width = image.shape[0], image.shape[1]
-        if windowed and width * height > IDEOGRAM_45_MAX_SOURCE_PIXELS:
-            raise ValueError(
-                f"Image 1 is {width}x{height}; editing a region supports images up to "
-                f"{IDEOGRAM_45_MAX_SOURCE_PIXELS} pixels (8192x8192)."
-            )
-        if context_window == "auto" and mask is None and not is_46:
-            raise ValueError("context_window 'auto' requires context_window_mask marking the area to edit.")
-        if mask is not None and len(images) > IDEOGRAM_45_MAX_IMAGES - 1:
-            raise ValueError(
-                f"With a mask, up to {IDEOGRAM_45_MAX_IMAGES - 2} reference images are supported; "
-                f"got {len(images) - 1}."
-            )
-        if context_window == "custom":
-            bboxes = model.get("context_window_bboxes")
-            if bboxes is None:
-                raise ValueError("context_window 'custom' requires a context_window_bboxes input with the region to edit.")
-            if is_46:
-                context_window = _ideogram_45_region(bboxes, width, height, IDEOGRAM_46_MAX_PIXELS, IDEOGRAM_46_MAX_SIDE)
-            else:
-                context_window = _ideogram_45_region(bboxes, width, height, IDEOGRAM_45_MAX_PIXELS, IDEOGRAM_45_MAX_SIDE)
-        if is_46 and not windowed:
-            image = _ideogram_46_fit(image)
-        files = []
-        if mask is not None:
-            files.append(("mask", ("mask.png", _ideogram_45_mask_file(mask, image), "image/png")))
-        files.extend(
-            ("reference_images", (f"image_{i}.png", _ideogram_45_image_file(ref), "image/png"))
-            for i, ref in enumerate(images[1:], start=2)
-        )
-        if is_46 or windowed:
-            budget = IDEOGRAM_45_MAX_UPLOAD_BYTES - sum(f.getbuffer().nbytes for _, (_, f, _) in files)
-            image_file = _ideogram_45_full_size_file(image, budget)
-        else:
-            image_file = ("image_1.png", _ideogram_45_image_file(image), "image/png")
-        files.insert(0, ("image", image_file))
-        if not is_46 and context_window == "none":
-            context_window = None
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path=IDEOGRAM_46_PRECISE_EDIT_PATH if is_46 else IDEOGRAM_45_PRECISE_EDIT_PATH, method="POST"),
-            response_model=IdeogramGenerateResponse,
-            data=Ideogram45Request(
-                prompt=prompt,
-                quality=model["quality"],
-                seed=model["seed"],
-                context_window=context_window,
-            ),
-            files=files,
-            content_type="multipart/form-data",
-        )
-        return IO.NodeOutput(await _ideogram_45_output(cls, response))
-
-
-def _ideogram_vector_image_file(image: torch.Tensor) -> BytesIO:
-    image = downscale_image_tensor_by_max_side(image.unsqueeze(0), max_side=IDEOGRAM_VECTOR_MAX_SIDE)
-    return tensor_to_bytesio(image, total_pixels=None, mime_type="image/png")
-
-
-async def _ideogram_vector_svgs(cls: type[IO.ComfyNode], generation_id: str) -> list[BytesIO]:
-    response = await poll_op(
-        cls,
-        ApiEndpoint(path=f"/proxy/ideogram/v1/generations/{generation_id}"),
-        response_model=IdeogramVectorGenerationResponse,
-        status_extractor=lambda r: r.status,
-    )
-    urls = [item.url for item in response.data or [] if item.url]
-    if not urls:
-        raise Exception("No SVGs were generated in the response")
-    return [await download_url_as_bytesio(url, cls=cls) for url in urls]
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class IdeogramVectorGenerateApi(IO.ComfyNode):
@@ -1601,47 +860,12 @@ class IdeogramVectorGenerateApi(IO.ComfyNode):
             outputs=[
                 IO.SVG.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.quality"], input_groups=["model.images"]),
-                expr="""
-                (
-                  $q := $lookup(widgets, "model.quality");
-                  $refs := $lookup(inputGroups, "model.images");
-                  {"type": "usd", "usd": $q = "low" ? 0.1859 : $q = "high" ? ($refs > 0 ? 0.4576 : 0.286) : 0.2288}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict):
-        validate_string(model["prompt"], strip_whitespace=True, min_length=1, max_length=9500)
-        images = _ideogram_45_images(model, check_first_aspect=True)
-        prompt = _resolve_image_refs(model["prompt"], len(images))
-        aspect_ratio = model["aspect_ratio"]
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path=IDEOGRAM_VECTOR_GENERATE_PATH, method="POST"),
-            response_model=IdeogramVectorSubmitResponse,
-            data=IdeogramVectorGenerateRequest(
-                prompt=prompt,
-                quality=model["quality"],
-                seed=model["seed"],
-                aspect_ratio=None if aspect_ratio == "auto" else aspect_ratio.replace(":", "x"),
-            ),
-            files=[
-                ("images", (f"image_{i}.png", _ideogram_vector_image_file(image), "image/png"))
-                for i, image in enumerate(images, start=1)
-            ],
-            content_type="multipart/form-data",
-        )
-        return IO.NodeOutput(SVG(await _ideogram_vector_svgs(cls, response.generation_id)))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class IdeogramVectorImageToSVGApi(IO.ComfyNode):
@@ -1679,32 +903,12 @@ class IdeogramVectorImageToSVGApi(IO.ComfyNode):
             outputs=[
                 IO.SVG.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(),
-                expr="""{"type":"usd","usd": 0.143}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict):
-        svgs = []
-        for image in model["image"]:
-            response = await sync_op(
-                cls,
-                ApiEndpoint(path=IDEOGRAM_VECTOR_VECTORIZE_PATH, method="POST"),
-                response_model=IdeogramVectorSubmitResponse,
-                data=IdeogramVectorizeRequest(mode=model["mode"]),
-                files=[("image", ("image.png", _ideogram_vector_image_file(image), "image/png"))],
-                content_type="multipart/form-data",
-            )
-            svgs.extend(await _ideogram_vector_svgs(cls, response.generation_id))
-        return IO.NodeOutput(SVG(svgs))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class IdeogramExtension(ComfyExtension):

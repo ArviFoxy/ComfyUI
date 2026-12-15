@@ -1,57 +1,11 @@
 import json
-import math
-import re
 
-import torch
-from pydantic import BaseModel
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
-from comfy_api_nodes.apis.bfl import (
-    BFLFluxEraseRequest,
-    BFLFluxExpandImageRequest,
-    BFLFluxFillImageRequest,
-    BFLFluxKontextProGenerateRequest,
-    BFLFluxProUltraGenerateRequest,
-    BFLFluxStatusResponse,
-    BFLFluxVideoEditRequest,
-    BFLFluxVideoUpscaleRequest,
-    BFLFluxVTORequest,
-    Flux2ProGenerateRequest,
-    Flux31ImageRequest,
-    Flux31ImageToVideoRequest,
-    Flux31ReferenceToVideoRequest,
-    Flux31VideoReference,
-    Flux31VideoRequest,
-    Flux3ImageRequest,
-    Flux3ImageToVideoRequest,
-    Flux3MaxKeyframe,
-    Flux3MaxResult,
-    Flux3MaxVideoRequest,
-    Flux3TextToVideoRequest,
-    Flux3VideoContinuationRequest,
-)
+from comfy_api.latest import IO, ComfyExtension
 from comfy_api_nodes.util import (
-    convert_mask_to_image,
-    download_url_to_image_tensor,
-    downscale_video_to_max_pixels,
-    download_url_to_video_output,
-    get_number_of_images,
-    resize_mask_to_image,
-    router_op,
-    tensor_to_base64_string,
-    tensor_to_bytesio,
-    upload_audio_to_comfyapi,
-    upload_file_to_comfyapi,
-    upload_image_to_comfyapi,
-    upload_images_to_comfyapi,
-    upload_video_to_comfyapi,
     validate_aspect_ratio_string,
-    validate_audio_duration,
-    validate_image_dimensions,
     validate_string,
-    validate_video_dimensions,
-    validate_video_duration,
 )
 
 
@@ -112,15 +66,7 @@ class FluxProUltraImageNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.06}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
@@ -129,35 +75,8 @@ class FluxProUltraImageNode(IO.ComfyNode):
         return True
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        aspect_ratio: str,
-        prompt_upsampling: bool = False,
-        raw: bool = False,
-        seed: int = 0,
-        image_prompt: Input.Image | None = None,
-        image_prompt_strength: float = 0.1,
-    ) -> IO.NodeOutput:
-        if image_prompt is None:
-            validate_string(prompt, strip_whitespace=False)
-        else:
-            validate_image_dimensions(image_prompt, min_width=256, min_height=256)
-        response = await router_op(
-            cls,
-            "bfl/flux-pro-1.1-ultra",
-            response_model=BFLFluxStatusResponse,
-            data=BFLFluxProUltraGenerateRequest(
-                prompt=prompt,
-                prompt_upsampling=prompt_upsampling,
-                seed=seed,
-                aspect_ratio=aspect_ratio,
-                raw=raw,
-                image_prompt=(image_prompt if image_prompt is None else tensor_to_base64_string(image_prompt)),
-                image_prompt_strength=(None if image_prompt is None else round(image_prompt_strength, 2)),
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class FluxKontextProImageNode(IO.ComfyNode):
@@ -216,12 +135,7 @@ class FluxKontextProImageNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
+            hidden=[IO.Hidden.unique_id],
         )
 
     MODEL = "bfl/flux-kontext-pro"
@@ -229,34 +143,8 @@ class FluxKontextProImageNode(IO.ComfyNode):
     DISPLAY_NAME = "Flux.1 Kontext [pro] Image"
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        aspect_ratio: str,
-        guidance: float,
-        steps: int,
-        input_image: Input.Image | None = None,
-        seed=0,
-        prompt_upsampling=False,
-    ) -> IO.NodeOutput:
-        validate_aspect_ratio_string(aspect_ratio, (1, 4), (4, 1))
-        if input_image is None:
-            validate_string(prompt, strip_whitespace=False)
-        response = await router_op(
-            cls,
-            cls.MODEL,
-            response_model=BFLFluxStatusResponse,
-            data=BFLFluxKontextProGenerateRequest(
-                prompt=prompt,
-                prompt_upsampling=prompt_upsampling,
-                guidance=round(guidance, 1),
-                steps=steps,
-                seed=seed,
-                aspect_ratio=aspect_ratio,
-                input_image=(input_image if input_image is None else tensor_to_base64_string(input_image)),
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class FluxKontextMaxImageNode(FluxKontextProImageNode):
@@ -344,50 +232,12 @@ class FluxProExpandNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.05}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        prompt: str,
-        prompt_upsampling: bool,
-        top: int,
-        bottom: int,
-        left: int,
-        right: int,
-        steps: int,
-        guidance: float,
-        seed=0,
-    ) -> IO.NodeOutput:
-        validate_image_dimensions(image, min_width=256, min_height=256)
-        response = await router_op(
-            cls,
-            "bfl/flux-pro-1.0-expand",
-            response_model=BFLFluxStatusResponse,
-            data=BFLFluxExpandImageRequest(
-                prompt=prompt,
-                prompt_upsampling=prompt_upsampling,
-                top=top,
-                bottom=bottom,
-                left=left,
-                right=right,
-                steps=steps,
-                guidance=guidance,
-                seed=seed,
-                image=tensor_to_base64_string(image),
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class FluxProFillNode(IO.ComfyNode):
@@ -440,47 +290,12 @@ class FluxProFillNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.05}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        mask: Input.Image,
-        prompt: str,
-        prompt_upsampling: bool,
-        steps: int,
-        guidance: float,
-        seed=0,
-    ) -> IO.NodeOutput:
-        validate_image_dimensions(image, min_width=256, min_height=256)
-        # prepare mask
-        mask = resize_mask_to_image(mask, image)
-        mask = tensor_to_base64_string(convert_mask_to_image(mask))
-        response = await router_op(
-            cls,
-            "bfl/flux-pro-1.0-fill",
-            response_model=BFLFluxStatusResponse,
-            data=BFLFluxFillImageRequest(
-                prompt=prompt,
-                prompt_upsampling=prompt_upsampling,
-                steps=steps,
-                guidance=guidance,
-                seed=seed,
-                image=tensor_to_base64_string(image[:, :, :, :3]),  # make sure image will have alpha channel removed
-                mask=mask,
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class FluxEraseNode(IO.ComfyNode):
@@ -514,40 +329,12 @@ class FluxEraseNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"range_usd","min_usd":0.03,"max_usd":0.06,"format":{"approximate":true}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        mask: Input.Image,
-        dilate_pixels: int = 10,
-        seed: int = 0,
-    ) -> IO.NodeOutput:
-        validate_image_dimensions(image, min_width=256, min_height=256)
-        mask = resize_mask_to_image(mask, image)
-        mask = tensor_to_base64_string(convert_mask_to_image(mask))
-        response = await router_op(
-            cls,
-            "bfl/erase-v1",
-            response_model=BFLFluxStatusResponse,
-            data=BFLFluxEraseRequest(
-                image=tensor_to_base64_string(image[:, :, :, :3]),  # make sure image will have alpha channel removed
-                mask=mask,
-                dilate_pixels=dilate_pixels,
-                seed=seed,
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class FluxVTONode(IO.ComfyNode):
@@ -578,37 +365,12 @@ class FluxVTONode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"range_usd","min_usd":0.0375,"max_usd":0.075,"format":{"approximate":true}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        person: Input.Image,
-        garment: Input.Image,
-        prompt: str = "",
-        seed: int = 0,
-    ) -> IO.NodeOutput:
-        response = await router_op(
-            cls,
-            "bfl/vto-v1",
-            response_model=BFLFluxStatusResponse,
-            data=BFLFluxVTORequest(
-                prompt=prompt,
-                person=tensor_to_base64_string(person[:, :, :, :3]),
-                garment=tensor_to_base64_string(garment[:, :, :, :3]),
-                seed=seed,
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Flux2ProImageNode(IO.ComfyNode):
@@ -678,50 +440,13 @@ class Flux2ProImageNode(IO.ComfyNode):
                 IO.Image.Input("images", optional=True, tooltip="Up to 9 images to be used as references."),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["width", "height"], inputs=["images"]),
-                expr=cls.PRICE_BADGE_EXPR,
-            ),
+            hidden=[IO.Hidden.unique_id],
             is_deprecated=True,
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        width: int,
-        height: int,
-        seed: int,
-        prompt_upsampling: bool,
-        images: Input.Image | None = None,
-    ) -> IO.NodeOutput:
-        reference_images = {}
-        if images is not None:
-            if get_number_of_images(images) > 9:
-                raise ValueError("The current maximum number of supported images is 9.")
-            for image_index in range(images.shape[0]):
-                key_name = f"input_image_{image_index + 1}" if image_index else "input_image"
-                reference_images[key_name] = tensor_to_base64_string(images[image_index], total_pixels=2048 * 2048)
-        response = await router_op(
-            cls,
-            cls.MODEL,
-            response_model=BFLFluxStatusResponse,
-            data=Flux2ProGenerateRequest(
-                prompt=prompt,
-                width=width,
-                height=height,
-                seed=seed,
-                prompt_upsampling=prompt_upsampling,
-                **reference_images,
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Flux2MaxImageNode(Flux2ProImageNode):
@@ -745,12 +470,6 @@ class Flux2MaxImageNode(Flux2ProImageNode):
         : {"type":"usd","usd": $outputCost}
     )
     """
-
-
-_FLUX2_MODELS = {
-    "Flux.2 [pro]": "bfl/flux-2-pro",
-    "Flux.2 [max]": "bfl/flux-2-max",
-}
 
 
 def _flux2_model_inputs():
@@ -814,86 +533,12 @@ class Flux2ImageNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(
-                    widgets=["model", "model.width", "model.height"],
-                    input_groups=["model.images"],
-                ),
-                expr="""
-                (
-                  $isMax := widgets.model = "flux.2 [max]";
-                  $MP := 1024 * 1024;
-                  $w := $lookup(widgets, "model.width");
-                  $h := $lookup(widgets, "model.height");
-                  $outMP := $max([1, $floor((($w * $h) + $MP - 1) / $MP)]);
-                  $outputCost := $isMax
-                    ? (0.07 + 0.03 * ($outMP - 1))
-                    : (0.03 + 0.015 * ($outMP - 1));
-                  $refMin := $isMax ? 0.03 : 0.015;
-                  $refMax := $isMax ? 0.24 : 0.12;
-                  $hasRefs := $lookup(inputGroups, "model.images") > 0;
-                  $hasRefs
-                    ? {
-                        "type": "range_usd",
-                        "min_usd": $outputCost + $refMin,
-                        "max_usd": $outputCost + $refMax,
-                        "format": { "approximate": true }
-                      }
-                    : {"type": "usd", "usd": $outputCost}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        model: dict,
-        seed: int,
-    ) -> IO.NodeOutput:
-        model_choice = model["model"]
-        model_id = _FLUX2_MODELS[model_choice]
-        width = model["width"]
-        height = model["height"]
-        images_dict = model.get("images") or {}
-
-        image_tensors: list[Input.Image] = [t for t in images_dict.values() if t is not None]
-        n_images = sum(get_number_of_images(t) for t in image_tensors)
-        if n_images > 8:
-            raise ValueError("The current maximum number of supported images is 8.")
-
-        flat_tensors: list[torch.Tensor] = []
-        for tensor in image_tensors:
-            if len(tensor.shape) == 4:
-                flat_tensors.extend(tensor[i] for i in range(tensor.shape[0]))
-            else:
-                flat_tensors.append(tensor)
-
-        reference_images: dict[str, str] = {}
-        for idx, tensor in enumerate(flat_tensors):
-            key_name = f"input_image_{idx + 1}" if idx else "input_image"
-            reference_images[key_name] = tensor_to_base64_string(tensor, total_pixels=2048 * 2048)
-
-        response = await router_op(
-            cls,
-            model_id,
-            response_model=BFLFluxStatusResponse,
-            data=Flux2ProGenerateRequest(
-                prompt=prompt,
-                width=width,
-                height=height,
-                seed=seed,
-                **reference_images,
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 _FLUX3_ASPECT_RATIOS = ["auto", "21:9", "2:1", "16:9", "4:3", "1:1", "3:4", "9:16"]
@@ -903,59 +548,6 @@ _FLUX3_MAX_CONTINUATION_DURATION = 15
 _FLUX3_DURATIONS = ["auto"] + [str(i) for i in range(_FLUX3_MIN_DURATION, _FLUX3_MAX_DURATION + 1)]
 _FLUX3_RESOLUTIONS = {"720p": "hd", "1080p": "fhd", "1440p": "qhd", "2160p": "uhd"}
 _FLUX3_MAX_IMAGES = 10
-_FLUX3_MIN_IMAGE_SIDE = 256
-_FLUX3_MAX_IMAGE_ASPECT = 64
-_FLUX3_MAX_START_VIDEO_PIXELS = 3840 * 2160
-
-
-def _flux3_validate_image(image: torch.Tensor) -> None:
-    validate_image_dimensions(image, min_width=_FLUX3_MIN_IMAGE_SIDE, min_height=_FLUX3_MIN_IMAGE_SIDE)
-    height, width = image.shape[-3], image.shape[-2]
-    if max(width, height) > _FLUX3_MAX_IMAGE_ASPECT * min(width, height):
-        raise ValueError(
-            f"Image aspect ratio is too extreme ({width}x{height}); "
-            f"FLUX 3 accepts at most {_FLUX3_MAX_IMAGE_ASPECT}:1."
-        )
-
-
-def _flux3_collect_images(images: dict | None, field_name: str) -> list[torch.Tensor]:
-    """Flatten Autogrow slots (each possibly batched) into single images and validate them."""
-    flat: list[torch.Tensor] = []
-    for tensor in (images or {}).values():
-        if tensor is None:
-            continue
-        if tensor.ndim == 4:
-            flat.extend(tensor[i] for i in range(tensor.shape[0]))
-        else:
-            flat.append(tensor)
-    if len(flat) > _FLUX3_MAX_IMAGES:
-        raise ValueError(f"FLUX 3 supports at most {_FLUX3_MAX_IMAGES} {field_name}, got {len(flat)}.")
-    for tensor in flat:
-        _flux3_validate_image(tensor)
-    return flat
-
-
-def _flux3_parse_times(value: str, image_count: int, duration: int | str) -> list[float]:
-    """Parse one keyframe time in seconds per image: increasing, inside the clip."""
-    parts = [part.strip() for part in value.split(",") if part.strip()]
-    if len(parts) != image_count:
-        raise ValueError(
-            f"Give one time per keyframe image: got {len(parts)} time(s) for {image_count} image(s)."
-        )
-    try:
-        times = [float(part) for part in parts]
-    except ValueError as exc:
-        raise ValueError(f"Keyframe times must be numbers in seconds, comma-separated; got '{value}'.") from exc
-    if not all(math.isfinite(time) for time in times):
-        raise ValueError(f"Keyframe times must be finite numbers in seconds; got '{value}'.")
-    if any(later - earlier < 1 / 24 - 1e-9 for earlier, later in zip(times, times[1:])):
-        raise ValueError(f"Keyframe times must increase by at least 1/24 s (one frame); got {times}.")
-    if times[0] < 0:
-        raise ValueError(f"Keyframe times cannot be negative; got {times[0]}.")
-    cap = _FLUX3_MAX_DURATION if duration == "auto" else int(duration)
-    if times[-1] > cap:
-        raise ValueError(f"Keyframe time {times[-1]}s is past the end of a {cap}s clip.")
-    return times
 
 
 class Flux3VideoNodeBase(IO.ComfyNode):
@@ -1046,11 +638,6 @@ class Flux3VideoNodeBase(IO.ComfyNode):
         )
 
 
-async def _bfl_video_execute(cls: type[IO.ComfyNode], model: str, request: BaseModel) -> IO.NodeOutput:
-    response = await router_op(cls, model, response_model=BFLFluxStatusResponse, data=request)
-    return IO.NodeOutput(await download_url_to_video_output(response.result["sample"]))
-
-
 class Flux3TextToVideoNode(Flux3VideoNodeBase):
     RATES = {"720p": 0.2431, "1080p": 0.4147, "1440p": 0.572, "2160p": 1.144}
 
@@ -1072,30 +659,12 @@ class Flux3TextToVideoNode(Flux3VideoNodeBase):
                 *cls.common_inputs(),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=cls.price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        aspect_ratio: str,
-        duration: str,
-        resolution: str,
-        generate_audio: bool,
-        safety_tolerance: int,
-        seed: int,
-    ) -> IO.NodeOutput:
-        request = Flux3TextToVideoRequest(
-            **cls.common_fields(prompt, aspect_ratio, duration, resolution, generate_audio, safety_tolerance)
-        )
-        return await _bfl_video_execute(cls, "bfl/flux-3-video", request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Flux3ImageToVideoNode(Flux3VideoNodeBase):
@@ -1150,49 +719,12 @@ class Flux3ImageToVideoNode(Flux3VideoNodeBase):
                 *cls.common_inputs(),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=cls.price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        keyframes: IO.Autogrow.Type,
-        placement: dict,
-        aspect_ratio: str,
-        duration: str,
-        resolution: str,
-        generate_audio: bool,
-        safety_tolerance: int,
-        seed: int,
-    ) -> IO.NodeOutput:
-        fields = cls.common_fields(prompt, aspect_ratio, duration, resolution, generate_audio, safety_tolerance)
-        images = _flux3_collect_images(keyframes, "keyframes")
-        if not images:
-            raise ValueError("Connect at least one keyframe image.")
-        times = None
-        if placement["placement"] == "at times":
-            times = _flux3_parse_times(placement["times"], len(images), fields["duration"])
-        elif len(images) >= 3 and fields["duration"] == "auto":
-            # spread images land evenly between the first and last, which needs a known length
-            raise ValueError(
-                f"Spreading {len(images)} images across the clip needs an explicit duration: "
-                "set duration, or place the images yourself with 'at times'."
-            )
-        urls = await upload_images_to_comfyapi(
-            cls, images, max_images=_FLUX3_MAX_IMAGES, wait_label="Uploading keyframes"
-        )
-        request = Flux3ImageToVideoRequest(
-            keyframes=list(zip(times, urls)) if times is not None else urls,
-            **fields,
-        )
-        return await _bfl_video_execute(cls, "bfl/flux-3-video", request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Flux3VideoContinuationNode(Flux3VideoNodeBase):
@@ -1222,40 +754,18 @@ class Flux3VideoContinuationNode(Flux3VideoNodeBase):
                 *cls.common_inputs(),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=cls.price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        video: Input.Video,
-        prompt: str,
-        aspect_ratio: str,
-        duration: str,
-        resolution: str,
-        generate_audio: bool,
-        safety_tolerance: int,
-        seed: int,
-    ) -> IO.NodeOutput:
-        fields = cls.common_fields(prompt, aspect_ratio, duration, resolution, generate_audio, safety_tolerance)
-        video = downscale_video_to_max_pixels(video, _FLUX3_MAX_START_VIDEO_PIXELS)
-        url = await upload_video_to_comfyapi(cls, video, wait_label="Uploading source video")
-        request = Flux3VideoContinuationRequest(start_video=url, **fields)
-        return await _bfl_video_execute(cls, "bfl/flux-3-video", request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
-_FLUX31_VIDEO_MODEL = "bfl/flux-3.1-video"
 _FLUX31_VIDEO_ASPECT_RATIOS = _FLUX3_ASPECT_RATIOS + ["9:21"]
 _FLUX31_VIDEO_DURATIONS = [str(i) for i in range(5, 21)]
 _FLUX31_VIDEO_MAX_PROMPT_LENGTH = 32768
 _FLUX31_VIDEO_MAX_REFERENCES = 8
-_FLUX31_VIDEO_MAX_AUDIO_DURATION = 60
 _FLUX31_VIDEO_PROMO_25_FROM = "2026-12-23T00:00:00.000Z"
 _FLUX31_VIDEO_LIST_FROM = "2027-01-06T00:00:00.000Z"
 _FLUX31_VIDEO_RATES = {
@@ -1286,35 +796,6 @@ _FLUX31_VIDEO_REFERENCE_RATES = {
         "quality": {"720p": 0.1859, "1080p": 0.3289, "1440p": 0.429, "2160p": 0.6292},
     },
 }
-_FLUX31_VIDEO_REF_RE = re.compile(r"@(?P<kind>image|video|audio)(?P<idx>\d*)(?!\w)", re.IGNORECASE | re.ASCII)
-
-
-def _flux31_video_slots(group: dict | None) -> list:
-    numbered = [(int(name.rsplit("_", 1)[1]), value) for name, value in (group or {}).items() if value is not None]
-    return [value for _, value in sorted(numbered)]
-
-
-def _flux31_video_resolve_refs(prompt: str, counts: dict[str, int]) -> str:
-    parts: list[str] = []
-    pos = 0
-    prev_end = -1
-    for match in _FLUX31_VIDEO_REF_RE.finditer(prompt):
-        start = match.start()
-        previous = prompt[start - 1] if start else ""
-        if start and start != prev_end and previous.isascii() and (previous.isalnum() or previous == "_"):
-            continue
-        kind = match.group("kind").lower()
-        index = int(match.group("idx") or 1)
-        if not 1 <= index <= counts[kind]:
-            raise ValueError(
-                f"The prompt references @{kind.capitalize()}{index}, but {kind}_{index} is not connected."
-            )
-        parts.append(prompt[pos:start])
-        parts.append(f"{kind} {index}")
-        pos = match.end()
-        prev_end = match.end()
-    parts.append(prompt[pos:])
-    return "".join(parts)
 
 
 class Flux31VideoNodeBase(IO.ComfyNode):
@@ -1424,30 +905,12 @@ class Flux31TextToVideoNode(Flux31VideoNodeBase):
                 *cls.common_inputs(),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=cls.price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        mode: str,
-        aspect_ratio: str,
-        duration: str,
-        resolution: str,
-        safety_tolerance: int,
-        seed: int,
-    ) -> IO.NodeOutput:
-        request = Flux31VideoRequest(
-            **cls.common_fields(prompt, mode, aspect_ratio, duration, resolution, safety_tolerance)
-        )
-        return await _bfl_video_execute(cls, _FLUX31_VIDEO_MODEL, request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Flux31ImageToVideoNode(Flux31VideoNodeBase):
@@ -1473,31 +936,12 @@ class Flux31ImageToVideoNode(Flux31VideoNodeBase):
                 *cls.common_inputs(),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=cls.price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        start_frame: torch.Tensor,
-        prompt: str,
-        mode: str,
-        aspect_ratio: str,
-        duration: str,
-        resolution: str,
-        safety_tolerance: int,
-        seed: int,
-    ) -> IO.NodeOutput:
-        fields = cls.common_fields(prompt, mode, aspect_ratio, duration, resolution, safety_tolerance)
-        url = await upload_image_to_comfyapi(cls, start_frame, wait_label="Uploading start frame")
-        request = Flux31ImageToVideoRequest(start_frame=url, **fields)
-        return await _bfl_video_execute(cls, _FLUX31_VIDEO_MODEL, request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Flux31ReferenceToVideoNode(Flux31VideoNodeBase):
@@ -1554,121 +998,16 @@ class Flux31ReferenceToVideoNode(Flux31VideoNodeBase):
                 *cls.common_inputs(),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=cls.price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        images: IO.Autogrow.Type,
-        videos: IO.Autogrow.Type,
-        audios: IO.Autogrow.Type,
-        prompt: str,
-        mode: str,
-        aspect_ratio: str,
-        duration: str,
-        resolution: str,
-        safety_tolerance: int,
-        seed: int,
-    ) -> IO.NodeOutput:
-        fields = cls.common_fields(prompt, mode, aspect_ratio, duration, resolution, safety_tolerance)
-        image_tensors: list[torch.Tensor] = []
-        for tensor in _flux31_video_slots(images):
-            if tensor.ndim == 4:
-                image_tensors.extend(tensor[i] for i in range(tensor.shape[0]))
-            else:
-                image_tensors.append(tensor)
-        video_inputs = _flux31_video_slots(videos)
-        audio_inputs = _flux31_video_slots(audios)
-        total = len(image_tensors) + len(video_inputs) + len(audio_inputs)
-        if not 1 <= total <= _FLUX31_VIDEO_MAX_REFERENCES:
-            raise ValueError(
-                f"Connect 1 to {_FLUX31_VIDEO_MAX_REFERENCES} references in total across images, videos "
-                f"and audio; got {total}."
-            )
-        for audio in audio_inputs:
-            validate_audio_duration(audio, max_duration=_FLUX31_VIDEO_MAX_AUDIO_DURATION)
-        fields["prompt"] = _flux31_video_resolve_refs(
-            fields["prompt"],
-            {"image": len(image_tensors), "video": len(video_inputs), "audio": len(audio_inputs)},
-        )
-        references: list[Flux31VideoReference] = []
-        if image_tensors:
-            urls = await upload_images_to_comfyapi(
-                cls, image_tensors, max_images=_FLUX31_VIDEO_MAX_REFERENCES, wait_label="Uploading images"
-            )
-            references.extend(Flux31VideoReference(type="image", url=url) for url in urls)
-        for index, video in enumerate(video_inputs, start=1):
-            url = await upload_video_to_comfyapi(cls, video, wait_label=f"Uploading video {index}")
-            references.append(Flux31VideoReference(type="video", url=url))
-        for index, audio in enumerate(audio_inputs, start=1):
-            url = await upload_audio_to_comfyapi(
-                cls, audio, container_format="mp3", codec_name="libmp3lame", mime_type="audio/mpeg"
-            )
-            references.append(Flux31VideoReference(type="audio", url=url))
-        request = Flux31ReferenceToVideoRequest(references=references, **fields)
-        return await _bfl_video_execute(cls, _FLUX31_VIDEO_MODEL, request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 _FLUX_VIDEO_UPSCALE_MODES = {"creative": 1, "precise": 0}
-_FLUX_VIDEO_UPSCALE_MAX_INPUT_PIXELS = 2560 * 1440
-_FLUX_VIDEO_UPSCALE_MAX_ASPECT_RATIO = 4.0
 _FLUX_VIDEO_UPSCALE_TARGETS = {"2K": (2560, 1440), "4K": (3840, 2160), "1080p": (1920, 1080)}
-
-
-async def _flux_video_upscale(
-    cls: type[IO.ComfyNode],
-    video: Input.Video,
-    target_resolution: dict,
-    mode: str,
-    prompt: str,
-    auto_downscale: bool,
-    safety_tolerance: int,
-) -> IO.NodeOutput:
-    validate_video_duration(video, min_duration=1.0, max_duration=20.0)
-    validate_video_dimensions(video, min_width=64, min_height=64)
-    width, height = video.get_dimensions()
-    if max(width, height) > _FLUX_VIDEO_UPSCALE_MAX_ASPECT_RATIO * min(width, height):
-        raise ValueError(f"Video aspect ratio must be between 1:4 and 4:1, got {width}x{height}.")
-    target = target_resolution["target_resolution"]
-    if target == "by factor":
-        if auto_downscale:
-            video = downscale_video_to_max_pixels(video, _FLUX_VIDEO_UPSCALE_MAX_INPUT_PIXELS)
-        elif width * height > _FLUX_VIDEO_UPSCALE_MAX_INPUT_PIXELS:
-            raise ValueError(
-                f"Video must be at most 2560x1440 pixels in area, got {width}x{height}. "
-                "Enable auto_downscale or use a smaller video."
-            )
-        upscale_factor = round(target_resolution["upscale_factor"], 1)
-    else:
-        box_w, box_h = _FLUX_VIDEO_UPSCALE_TARGETS[target]
-        if height > width:
-            box_w, box_h = box_h, box_w
-        fit = min(box_w / width, box_h / height)
-        if fit < 1.5:
-            if not auto_downscale:
-                raise ValueError(
-                    f"A {width}x{height} video is too large to upscale to {target}. "
-                    "Enable auto_downscale or use a smaller video."
-                )
-            video = downscale_video_to_max_pixels(video, int(width * height * (fit / 1.5) ** 2))
-            width, height = video.get_dimensions()
-        upscale_factor = min(max(min(box_w / width, box_h / height), 1.5), 3.0)
-    url = await upload_video_to_comfyapi(cls, video, wait_label="Uploading source video")
-    request = BFLFluxVideoUpscaleRequest(
-        input_video=url,
-        upscale_factor=upscale_factor,
-        creativity=_FLUX_VIDEO_UPSCALE_MODES[mode],
-        prompt=prompt.strip() or None,
-        safety_tolerance=safety_tolerance,
-    )
-    return await _bfl_video_execute(cls, "bfl/video-upscale-v1", request)
 
 
 class FluxVideoUpscaleNode(IO.ComfyNode):
@@ -1736,47 +1075,13 @@ class FluxVideoUpscaleNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["mode"]),
-                expr="""
-                    (
-                      $precise := widgets.mode = "precise";
-                      {"type":"range_usd",
-                       "min_usd": $precise ? 0.09897583 : 0.14139404,
-                       "max_usd": $precise ? 0.6863424 : 0.98048914,
-                       "format": {"approximate": true, "suffix": "/s", "note": "(1080p-5K output)"}}
-                    )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
             is_deprecated=True,
         )
 
     @classmethod
-    async def execute(
-        cls,
-        video: Input.Video,
-        upscale_factor: float,
-        mode: str,
-        prompt: str,
-        auto_downscale: bool,
-        safety_tolerance: int,
-        seed: int,
-    ) -> IO.NodeOutput:
-        return await _flux_video_upscale(
-            cls,
-            video,
-            {"target_resolution": "by factor", "upscale_factor": upscale_factor},
-            mode,
-            prompt,
-            auto_downscale,
-            safety_tolerance,
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class FluxVideoUpscaleNodeV2(IO.ComfyNode):
@@ -1859,55 +1164,12 @@ class FluxVideoUpscaleNodeV2(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["target_resolution", "mode"]),
-                expr="""
-                    (
-                      $rates := widgets.mode = "precise"
-                        ? {"1080p": 0.09897583, "2k": 0.17595703, "4k": 0.39590332}
-                        : {"1080p": 0.14139404, "2k": 0.25136719, "4k": 0.56557617};
-                      $rate := $lookup($rates, $string(widgets.target_resolution));
-                      $rate
-                        ? {"type":"usd","usd": $rate, "format": {"approximate": true, "suffix": "/s"}}
-                        : {"type":"range_usd",
-                           "min_usd": $lookup($rates, "1080p"),
-                           "max_usd": widgets.mode = "precise" ? 0.6863424 : 0.98048914,
-                           "format": {"approximate": true, "suffix": "/s", "note": "(1080p-5K output)"}}
-                    )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        video: Input.Video,
-        target_resolution: dict,
-        mode: str,
-        prompt: str,
-        auto_downscale: bool,
-        safety_tolerance: int,
-        seed: int,
-    ) -> IO.NodeOutput:
-        return await _flux_video_upscale(
-            cls, video, target_resolution, mode, prompt, auto_downscale, safety_tolerance
-        )
-
-
-_FLUX_VIDEO_EDIT_FPS = 24
-_FLUX_VIDEO_EDIT_MIN_FRAMES = 17
-_FLUX_VIDEO_EDIT_MAX_FRAMES = 361
-_FLUX_VIDEO_EDIT_MIN_DURATION = (_FLUX_VIDEO_EDIT_MIN_FRAMES - 0.5) / _FLUX_VIDEO_EDIT_FPS
-_FLUX_VIDEO_EDIT_MAX_DURATION = _FLUX_VIDEO_EDIT_MAX_FRAMES / _FLUX_VIDEO_EDIT_FPS
-_FLUX_VIDEO_EDIT_MIN_SIDE = 160
-_FLUX_VIDEO_EDIT_MAX_PROMPT_LENGTH = 4096
-_FLUX_VIDEO_EDIT_MAX_PIXELS = 1280 * 704
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class FluxVideoEditNode(IO.ComfyNode):
@@ -1961,73 +1223,18 @@ class FluxVideoEditNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.0429,"format":{"suffix":"/second"}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        video: Input.Video,
-        prompt: str,
-        auto_downscale: bool,
-        safety_tolerance: int,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(
-            prompt, field_name="prompt", min_length=1, max_length=_FLUX_VIDEO_EDIT_MAX_PROMPT_LENGTH
-        )
-        validate_video_duration(
-            video,
-            min_duration=_FLUX_VIDEO_EDIT_MIN_DURATION,
-            max_duration=_FLUX_VIDEO_EDIT_MAX_DURATION,
-        )
-        validate_video_dimensions(
-            video, min_width=_FLUX_VIDEO_EDIT_MIN_SIDE, min_height=_FLUX_VIDEO_EDIT_MIN_SIDE
-        )
-        if auto_downscale:
-            width, height = video.get_dimensions()
-            scale = math.sqrt(_FLUX_VIDEO_EDIT_MAX_PIXELS / (width * height))
-            if min(width, height) * scale >= _FLUX_VIDEO_EDIT_MIN_SIDE:
-                video = downscale_video_to_max_pixels(video, _FLUX_VIDEO_EDIT_MAX_PIXELS)
-        url = await upload_video_to_comfyapi(cls, video, wait_label="Uploading source video")
-        request = BFLFluxVideoEditRequest(
-            video=url,
-            prompt=prompt.strip(),
-            safety_tolerance=safety_tolerance,
-        )
-        return await _bfl_video_execute(cls, "bfl/video-edit-v1", request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 _FLUX3_IMAGE_ASPECT_RATIOS = [
     "auto", "21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4", "1:1", "4:5", "3:4", "5:7", "2:3", "9:16", "1:2", "9:21"
 ]
 _FLUX3_IMAGE_RESOLUTIONS = {"0.75K": "768sq", "1K": "1k", "1.5K": "1.5k", "2K": "2k", "4K": "4k"}
-_FLUX3_IMAGE_MAX_PROMPT_LENGTH = 15000
-
-
-def _flux3_box_rows(elements: list) -> list[dict]:
-    rows = []
-    for index, element in enumerate(elements, start=1):
-        parts = []
-        if element.get("type") == "text":
-            parts.append(f'the text "{element.get("text", "")}"')
-        if element.get("desc"):
-            parts.append(element["desc"])
-        if element.get("color_palette"):
-            parts.append("colors " + ", ".join(element["color_palette"]))
-        row = {"id": f"box_{index}", "bbox": element["bbox"]}
-        if parts:
-            row["desc"] = ", ".join(parts)
-        rows.append(row)
-    return rows
 
 
 class Flux3ImageNode(IO.ComfyNode):
@@ -2100,63 +1307,12 @@ class Flux3ImageNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["resolution"]),
-                expr="""
-                (
-                  $prices := {"0.75k": 0.05863, "1k": 0.06864, "1.5k": 0.1001, "2k": 0.143, "4k": 0.86801};
-                  {"type": "usd", "usd": $lookup($prices, widgets.resolution)}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        images: IO.Autogrow.Type,
-        aspect_ratio: str,
-        resolution: str,
-        grounding: bool,
-        safety_tolerance: int,
-        seed: int,
-        bounding_boxes: list | None = None,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, field_name="prompt", min_length=1, max_length=_FLUX3_IMAGE_MAX_PROMPT_LENGTH)
-        if bounding_boxes:
-            prompt = f"{prompt} {json.dumps(_flux3_box_rows(bounding_boxes), ensure_ascii=False)}"
-            if len(prompt) > _FLUX3_IMAGE_MAX_PROMPT_LENGTH:
-                raise ValueError(
-                    f"The prompt together with the bounding boxes is {len(prompt)} characters long, "
-                    f"the limit is {_FLUX3_IMAGE_MAX_PROMPT_LENGTH}. Shorten the prompt or the box descriptions."
-                )
-        reference_images = _flux3_collect_images(images, "reference images")
-        image_urls = None
-        if reference_images:
-            image_urls = await upload_images_to_comfyapi(
-                cls, reference_images, max_images=_FLUX3_MAX_IMAGES, wait_label="Uploading references"
-            )
-        response = await router_op(
-            cls,
-            "bfl/flux-3-image",
-            response_model=BFLFluxStatusResponse,
-            data=Flux3ImageRequest(
-                prompt=prompt,
-                images=image_urls,
-                aspect_ratio=aspect_ratio,
-                resolution=_FLUX3_IMAGE_RESOLUTIONS[resolution],
-                grounding=grounding,
-                safety_tolerance=safety_tolerance,
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 _FLUX31_MATCH_IMAGE = "match image 1"
@@ -2169,90 +1325,6 @@ _FLUX31_IMAGE_RESOLUTIONS = {
     "4K": "16MP",
 }
 _FLUX31_MAX_IMAGES = 10
-_FLUX31_MAX_BOXES = 32
-_FLUX31_MAX_PROMPT_LENGTH = 32768
-_FLUX31_FIRST_IMAGE_PIXELS = 4096 * 4096
-_FLUX31_MAX_IMAGE_BYTES = 20_000_000
-_FLUX31_CLICK_BOX_SIZE = 0.1
-
-
-def _flux31_box_span(start: float, end: float) -> list[float]:
-    if end > start:
-        return [start, end]
-    start = min(max(start - _FLUX31_CLICK_BOX_SIZE / 2, 0.0), 1.0 - _FLUX31_CLICK_BOX_SIZE)
-    return [start, start + _FLUX31_CLICK_BOX_SIZE]
-
-
-def _flux31_box_rows(elements: list) -> list[dict]:
-    rows = _flux3_box_rows(elements)
-    for row in rows:
-        ymin, xmin, ymax, xmax = (float(v) / 1000.0 for v in row["bbox"])
-        top, bottom = _flux31_box_span(ymin, ymax)
-        left, right = _flux31_box_span(xmin, xmax)
-        row["bbox"] = [top, left, bottom, right]
-    return rows
-
-
-def _flux31_validate_inputs(
-    images: list[torch.Tensor], mask: torch.Tensor | None, aspect_ratio: str, resolution: str, box_count: int
-) -> None:
-    if len(images) > _FLUX31_MAX_IMAGES:
-        raise ValueError(f"FLUX 3.1 Image supports at most {_FLUX31_MAX_IMAGES} images, got {len(images)}.")
-    if box_count > _FLUX31_MAX_BOXES:
-        raise ValueError(f"FLUX 3.1 Image supports at most {_FLUX31_MAX_BOXES} bounding boxes, got {box_count}.")
-    match_image = _FLUX31_MATCH_IMAGE in (aspect_ratio, resolution)
-    if not images:
-        if match_image or mask is not None:
-            raise ValueError("Connect image_1: 'match image 1' and the mask apply to it.")
-        return
-    height, width = images[0].shape[0], images[0].shape[1]
-    if match_image and max(width, height) > 8 * min(width, height):
-        raise ValueError(f"'match image 1' supports image_1 up to 8:1, got {width}x{height}.")
-    if resolution == _FLUX31_MATCH_IMAGE and width * height < 250000:
-        raise ValueError(f"resolution 'match image 1' needs image_1 of at least 0.25 megapixels, got {width}x{height}.")
-    if mask is None:
-        return
-    if len(images) > _FLUX31_MAX_IMAGES - 1:
-        raise ValueError(f"With a mask, connect at most {_FLUX31_MAX_IMAGES - 1} images.")
-    if aspect_ratio not in ("auto", _FLUX31_MATCH_IMAGE):
-        raise ValueError(f"With a mask, set aspect_ratio to auto or {_FLUX31_MATCH_IMAGE}.")
-    mask_height, mask_width = mask.shape[-2], mask.shape[-1]
-    if abs(mask_width * height - width * mask_height) > 0.03 * width * mask_height:
-        raise ValueError(
-            f"The mask must have the aspect ratio of image_1 ({width}x{height}), got {mask_width}x{mask_height}."
-        )
-    target = _FLUX31_IMAGE_RESOLUTIONS.get(resolution)
-    if target and int(target[:-2]) * 1_000_000 > 9 * min(width * height, _FLUX31_FIRST_IMAGE_PIXELS):
-        raise ValueError(
-            f"With a mask, the result can be at most 3x the size of image_1 ({width}x{height}). "
-            f"Pick a lower resolution or '{_FLUX31_MATCH_IMAGE}'."
-        )
-
-
-def _flux31_match_size(image: torch.Tensor, aspect_ratio: str) -> tuple[int, int]:
-    height, width = image.shape[0], image.shape[1]
-    pixels = min(width * height, _FLUX31_FIRST_IMAGE_PIXELS)
-    if aspect_ratio in ("auto", _FLUX31_MATCH_IMAGE):
-        if pixels == width * height:
-            return width, height
-        ratio = width / height
-    else:
-        ratio_width, ratio_height = aspect_ratio.split(":")
-        ratio = int(ratio_width) / int(ratio_height)
-    if ratio >= 1:
-        height = math.ceil(math.sqrt(pixels / ratio))
-        return math.ceil(height * ratio), height
-    width = math.ceil(math.sqrt(pixels * ratio))
-    return width, math.ceil(width / ratio)
-
-
-async def _flux31_upload_full_size(cls: type[IO.ComfyNode], image: torch.Tensor, wait_label: str) -> str:
-    pixels = min(image.shape[0] * image.shape[1], _FLUX31_FIRST_IMAGE_PIXELS)
-    data = tensor_to_bytesio(image, total_pixels=pixels)
-    while data.getbuffer().nbytes > _FLUX31_MAX_IMAGE_BYTES:
-        pixels = int(pixels * 0.9 * _FLUX31_MAX_IMAGE_BYTES / data.getbuffer().nbytes)
-        data = tensor_to_bytesio(image, total_pixels=pixels)
-    return await upload_file_to_comfyapi(cls, data, data.name, "image/png", wait_label)
 
 
 class Flux31ImageNode(IO.ComfyNode):
@@ -2340,84 +1412,14 @@ class Flux31ImageNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["mode", "resolution"]),
-                expr="""
-                (
-                  $prices := {
-                    "fast": {"1k": 0.02145, "1.5k": 0.03432, "2k": 0.0572, "2.5k": 0.09438, "3.5k": 0.12727, "4k": 0.1573},
-                    "quality": {"1k": 0.0429, "1.5k": 0.06006, "2k": 0.0858, "2.5k": 0.1859, "3.5k": 0.29029, "4k": 0.4004}
-                  };
-                  $mode := $lookup($prices, widgets.mode);
-                  $usd := $lookup($mode, widgets.resolution);
-                  $usd ? {"type": "usd", "usd": $usd}
-                       : {"type": "range_usd", "min_usd": $lookup($mode, "1k"), "max_usd": $lookup($mode, "4k")}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        images: IO.Autogrow.Type,
-        mode: str,
-        aspect_ratio: str,
-        resolution: str,
-        grounding: str,
-        seed: int,
-        safety_tolerance: int,
-        mask: Input.Mask | None = None,
-        bounding_boxes: list | None = None,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, field_name="prompt", min_length=1, max_length=_FLUX31_MAX_PROMPT_LENGTH)
-        reference_images = [image for tensor in (images or {}).values() if tensor is not None for image in tensor]
-        _flux31_validate_inputs(
-            reference_images, mask, aspect_ratio, resolution, len(bounding_boxes) if bounding_boxes else 0
-        )
-        image_urls = None
-        if reference_images:
-            image_urls = [await _flux31_upload_full_size(cls, reference_images[0], "Uploading image 1")]
-            if len(reference_images) > 1:
-                image_urls += await upload_images_to_comfyapi(
-                    cls, reference_images[1:], max_images=_FLUX31_MAX_IMAGES - 1, wait_label="Uploading references"
-                )
-        mask_url = None
-        if mask is not None:
-            mask_url = await _flux31_upload_full_size(cls, convert_mask_to_image(mask[:1])[0], "Uploading mask")
-        width = height = None
-        if resolution == _FLUX31_MATCH_IMAGE:
-            width, height = _flux31_match_size(reference_images[0], aspect_ratio)
-        response = await router_op(
-            cls,
-            "bfl/flux-3.1-image",
-            response_model=BFLFluxStatusResponse,
-            data=Flux31ImageRequest(
-                prompt=prompt,
-                images=image_urls,
-                mask=mask_url,
-                bounding_boxes=_flux31_box_rows(bounding_boxes) if bounding_boxes else None,
-                mode=mode,
-                aspect_ratio="match_first_image" if aspect_ratio == _FLUX31_MATCH_IMAGE else aspect_ratio,
-                resolution=_FLUX31_IMAGE_RESOLUTIONS.get(resolution),
-                width=width,
-                height=height,
-                grounding=grounding,
-                safety_tolerance=safety_tolerance,
-                output_format="png",
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
-_FLUX3MAX_FPS = 24
 _FLUX3MAX_MAX_PROMPT_LENGTH = 50000
 
 
@@ -2505,11 +1507,6 @@ class Flux3MaxVideoNodeBase(IO.ComfyNode):
         )
 
 
-async def _flux3max_execute(cls: type[IO.ComfyNode], model: str, request: Flux3MaxVideoRequest) -> IO.NodeOutput:
-    result = await router_op(cls, model, response_model=Flux3MaxResult, data=request)
-    return IO.NodeOutput(await download_url_to_video_output(result.video.url))
-
-
 class Flux3MaxTextToVideoNode(Flux3MaxVideoNodeBase):
 
     @classmethod
@@ -2530,30 +1527,12 @@ class Flux3MaxTextToVideoNode(Flux3MaxVideoNodeBase):
                 *cls.common_inputs(),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=cls.price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        aspect_ratio: str,
-        duration: str,
-        resolution: str,
-        reasoning_level: str,
-        generate_audio: bool,
-        seed: int,
-    ) -> IO.NodeOutput:
-        request = Flux3MaxVideoRequest(
-            **cls.common_fields(prompt, aspect_ratio, duration, resolution, reasoning_level, generate_audio, seed)
-        )
-        return await _flux3max_execute(cls, "fal/flux-3-max", request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Flux3MaxImageToVideoNode(Flux3MaxVideoNodeBase):
@@ -2606,60 +1585,12 @@ class Flux3MaxImageToVideoNode(Flux3MaxVideoNodeBase):
                 *cls.common_inputs(),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=cls.price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        keyframes: IO.Autogrow.Type,
-        placement: dict,
-        aspect_ratio: str,
-        duration: str,
-        resolution: str,
-        reasoning_level: str,
-        generate_audio: bool,
-        seed: int,
-    ) -> IO.NodeOutput:
-        fields = cls.common_fields(prompt, aspect_ratio, duration, resolution, reasoning_level, generate_audio, seed)
-        images = [
-            image
-            for batch in keyframes.values()
-            if batch is not None
-            for image in (batch if batch.ndim == 4 else [batch])
-        ]
-        if len(images) > _FLUX3_MAX_IMAGES:
-            raise ValueError(f"FLUX 3 Max supports at most {_FLUX3_MAX_IMAGES} keyframe images, got {len(images)}.")
-        if not images:
-            raise ValueError("Connect at least one keyframe image.")
-        times = None
-        if placement["placement"] == "at times":
-            times = _flux3_parse_times(placement["times"], len(images), fields["duration"])
-        urls = await upload_images_to_comfyapi(
-            cls, images, max_images=_FLUX3_MAX_IMAGES, wait_label="Uploading keyframes"
-        )
-        if times is None and len(urls) <= 2:
-            request = Flux3MaxVideoRequest(
-                image_url=urls[0], end_image_url=urls[1] if len(urls) == 2 else None, **fields
-            )
-            return await _flux3max_execute(cls, "fal/flux-3-max-i2v", request)
-        if times is None:
-            last_frame = fields["duration"] * _FLUX3MAX_FPS
-            frames = [round(i * last_frame / (len(urls) - 1)) for i in range(len(urls))]
-        else:
-            frames = [round(time * _FLUX3MAX_FPS) for time in times]
-        request = Flux3MaxVideoRequest(
-            keyframes=[Flux3MaxKeyframe(image_url=url, frame_index=frame) for url, frame in zip(urls, frames)],
-            **fields,
-        )
-        return await _flux3max_execute(cls, "fal/flux-3-max-keyframes", request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class BFLExtension(ComfyExtension):

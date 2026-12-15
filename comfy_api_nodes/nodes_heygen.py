@@ -1,82 +1,21 @@
-import re
-
-import torch
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
+from comfy_api.latest import IO, ComfyExtension
 from comfy_api_nodes.apis.heygen import (
     HEYGEN_AVATAR_MAP,
     HEYGEN_AVATAR_OPTIONS,
     HEYGEN_TRANSLATE_LANGUAGES,
-    HEYGEN_VOICE_GENERAL_MAP,
     HEYGEN_VOICE_GENERAL_OPTIONS,
     HEYGEN_VOICE_LANGUAGES,
-    HEYGEN_VOICE_TTS_MAP,
     HEYGEN_VOICE_TTS_OPTIONS,
 )
-from comfy_api_nodes.util import (
-    ApiEndpoint,
-    audio_bytes_to_audio_input,
-    download_url_as_bytesio,
-    download_url_to_image_tensor,
-    download_url_to_video_output,
-    downscale_image_tensor_by_max_side,
-    downscale_video_to_max_pixels,
-    get_number_of_images,
-    poll_op_raw,
-    sync_op_raw,
-    upload_audio_to_comfyapi,
-    upload_image_to_comfyapi,
-    upload_images_to_comfyapi,
-    upload_video_to_comfyapi,
-    validate_audio_duration,
-    validate_image_aspect_ratio,
-    validate_string,
-    validate_video_duration,
-)
-from server import PromptServer
 
-_VIDEOS_PATH = "/proxy/heygen/v3/videos"
-_MODEL_VIDEOS_PATH = "/proxy/heygen/v3/models/videos"
-_TRANSLATIONS_PATH = "/proxy/heygen/v3/video-translations"
-_SPEECH_PATH = "/proxy/heygen/v3/voices/speech"
-_AVATARS_PATH = "/proxy/heygen/v3/avatars"
-_LOOKS_PATH = "/proxy/heygen/v3/avatars/looks"
-_MODEL_VOICES_PATH = "/proxy/heygen/v3/models/audio/voices"
-_MODEL_TTS_PATH = "/proxy/heygen/v3/models/audio/tts"
-_MODEL_CLONE_TTS_PATH = "/proxy/heygen/v3/models/audio/clone-tts"
-_MODEL_AVATARS_PATH = "/proxy/heygen/v3/models/avatars"
-_MODEL_DECISIONS_PATH = "/proxy/heygen/v3/models/decisions"
 
 _DECISION_MODELS = ["heygen-decision-1", "heygen-decision-1-turbo"]
 _DECISION_MAX_IMAGES = 4
-_DECISION_PRICE_BADGE = IO.PriceBadge(
-    depends_on=IO.PriceBadgeDepends(widgets=["model"]),
-    expr="""
-    (
-      $promo := $now() < "2026-12-01T08:00:00.000Z";
-      $rate := widgets.model = "heygen-decision-1-turbo"
-        ? ($promo ? 0.06006 : 0.1287)
-        : ($promo ? 0.1001 : 0.2002);
-      {"type":"usd","usd":$rate,"format":{"approximate":true,"suffix":" per 1M tokens"}}
-    )
-    """,
-)
 
 _DEFAULT_VOICE_OPTION = "(avatar's default voice)"
 _VOICE_LANGUAGE_OPTIONS = ["auto", *HEYGEN_VOICE_LANGUAGES]
-_VOICE_TTS_PRICE_BADGE = IO.PriceBadge(
-    depends_on=IO.PriceBadgeDepends(widgets=["model", "model.text"]),
-    expr="""
-    (
-      $t := $lookup(widgets, "model.text");
-      $rate := widgets.model = "heygen-voice-1-turbo" ? 0.010725 : 0.0429;
-      $type($t) = "string" and $length($t) > 0
-        ? {"type":"usd","usd": $length($t) * $rate / 1000}
-        : {"type":"usd","usd": $rate, "format":{"approximate":true,"suffix":"/1K chars"}}
-    )
-    """,
-)
 
 _AVATARS_BY_ENGINE = {
     e: [label for label, (_aid, _atype, engines) in HEYGEN_AVATAR_MAP.items() if e in engines]
@@ -85,110 +24,6 @@ _AVATARS_BY_ENGINE = {
 
 _AVATAR6_MODELS = ["heygen-avatar-6", "heygen-avatar-6-turbo"]
 _AVATAR6_LOOKS = [label for label, (_aid, _atype, engines) in HEYGEN_AVATAR_MAP.items() if "heygen-avatar-6" in engines]
-_AVATAR6_SIZES = {
-    "1080p": {"16:9": (1920, 1080), "9:16": (1080, 1920), "1:1": (1080, 1080), "4:5": (1080, 1350), "5:4": (1350, 1080)},
-    "2k": {"16:9": (2880, 1620), "9:16": (1620, 2880), "1:1": (1620, 1620), "4:5": (1620, 2024), "5:4": (2024, 1620)},
-}
-
-_REFERENCE_TAG_RE = re.compile(r"(?<!\w)@(image|video|audio)(\d*)(?!\w)", re.IGNORECASE | re.ASCII)
-_REFERENCE_LABELS = {"image": "Picture", "video": "Video", "audio": "Audio"}
-
-
-def _rewrite_reference_tags(prompt: str, counts: dict[str, int]) -> str:
-    def repl(match: re.Match) -> str:
-        kind = match.group(1).lower()
-        idx = int(match.group(2) or 1)
-        if not 1 <= idx <= counts[kind]:
-            raise ValueError(
-                f"The prompt references @{kind.capitalize()}{idx}, "
-                f"but only {counts[kind]} reference {kind} inputs are connected."
-            )
-        return f"<{_REFERENCE_LABELS[kind]} {idx}>"
-
-    prev = None
-    while prev != prompt:
-        prev = prompt
-        prompt = _REFERENCE_TAG_RE.sub(repl, prompt)
-    return prompt
-
-
-async def _apply_speech_source(cls: type[IO.ComfyNode], payload: dict, speech: dict, require_voice: bool) -> None:
-    """Fill script/audio speech fields of a /v3/videos payload from the DynamicCombo dict."""
-    if speech["speech"] == "audio":
-        payload["audio_url"] = await upload_audio_to_comfyapi(
-            cls, speech["audio"], container_format="mp3", codec_name="libmp3lame", mime_type="audio/mpeg"
-        )
-    elif speech["speech"] == "script":
-        validate_string(speech["text"], strip_whitespace=True, min_length=1, max_length=5000)
-        payload["script"] = speech["text"]
-        voice_id = speech.get("custom_voice_id", "").strip()
-        if not voice_id and speech["voice"] != _DEFAULT_VOICE_OPTION:
-            voice_id = HEYGEN_VOICE_GENERAL_MAP[speech["voice"]]
-        if voice_id:
-            payload["voice_id"] = voice_id
-        elif require_voice:
-            raise ValueError("A voice is required when driving the video with a text script.")
-        speed = speech.get("voice_speed", 1.0)
-        if speed != 1.0:
-            payload["voice_settings"] = {"speed": round(speed, 2)}
-
-
-async def _create_and_poll_video(
-    cls: type[IO.ComfyNode], create_path: str, payload: dict, max_poll_attempts: int
-) -> dict:
-    """POST a video payload, poll /v3/videos until terminal, and return the final video data."""
-    created = await sync_op_raw(
-        cls,
-        ApiEndpoint(path=create_path, method="POST"),
-        data=payload,
-    )
-    video_id = (created.get("data") or {}).get("video_id")
-    if not video_id:
-        raise ValueError(f"HeyGen did not return a video_id: {created}")
-    final = await poll_op_raw(
-        cls,
-        ApiEndpoint(path=f"{_VIDEOS_PATH}/{video_id}"),
-        status_extractor=lambda r: (r.get("data") or {}).get("status"),
-        queued_statuses=["pending", "waiting"],
-        poll_interval=5.0,
-        max_poll_attempts=max_poll_attempts,
-    )
-    data = final["data"]
-    if not data.get("video_url"):
-        raise ValueError(f"HeyGen returned no video_url for video {video_id}.")
-    return data
-
-
-async def _resolve_avatar(
-    cls: type[IO.ComfyNode], avatar_label: str, custom_avatar_id: str, engine_choice: str
-) -> tuple[str, str | None]:
-    """Resolve (avatar_id, engine_type) from the combo/override + engine widgets."""
-    custom_avatar_id = custom_avatar_id.strip()
-    if custom_avatar_id:
-        look = (
-            await sync_op_raw(
-                cls,
-                ApiEndpoint(path=f"{_LOOKS_PATH}/{custom_avatar_id}"),
-                final_label_on_success=None,
-            )
-        ).get("data") or {}
-        avatar_id = custom_avatar_id
-        avatar_label = look.get("name") or custom_avatar_id
-        supported = look.get("supported_api_engines") or []
-    else:
-        avatar_id, avatar_type, supported = HEYGEN_AVATAR_MAP[avatar_label]
-
-    if engine_choice == "auto":
-        engine = next((e for e in ("avatar_iv", "avatar_iii", "avatar_v") if e in supported), None)
-    else:
-        engine = engine_choice
-        if supported and engine not in supported:
-            raise ValueError(
-                f"Avatar '{avatar_label}' does not support the {engine} engine "
-                f"(supported: {', '.join(supported)}). Set engine to 'auto' to pick "
-                "a compatible engine automatically."
-            )
-    return avatar_id, engine
 
 
 class HeyGenTalkingPhotoNode(IO.ComfyNode):
@@ -288,40 +123,12 @@ class HeyGenTalkingPhotoNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.0715,"format":{"suffix":"/second"}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        speech: dict,
-        resolution: str = "1080p",
-        aspect_ratio: str = "auto",
-        expressiveness: str = "low",
-        seed: int = 0,
-    ) -> IO.NodeOutput:
-        image = downscale_image_tensor_by_max_side(image, max_side=2000)
-        image_url = await upload_image_to_comfyapi(cls, image, mime_type="image/png", total_pixels=None)
-        payload = {
-            "type": "image",
-            "image": {"type": "url", "url": image_url},
-            "resolution": resolution,
-            "aspect_ratio": aspect_ratio,
-            "expressiveness": expressiveness,
-            "title": "ComfyUI Talking Photo",
-        }
-        await _apply_speech_source(cls, payload, speech, require_voice=True)
-        video = await _create_and_poll_video(cls, _VIDEOS_PATH, payload, max_poll_attempts=480)
-        return IO.NodeOutput(await download_url_to_video_output(video["video_url"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HeyGenAvatarVideoNode(IO.ComfyNode):
@@ -474,55 +281,12 @@ class HeyGenAvatarVideoNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["engine"]),
-                expr="""
-                widgets.engine = "avatar_iii"
-                  ? {"type":"range_usd","min_usd":0.0143,"max_usd":0.023595,"format":{"suffix":"/second"}}
-                  : widgets.engine = "avatar_v"
-                  ? {"type":"usd","usd":0.1716,"format":{"suffix":"/second"}}
-                  : widgets.engine = "avatar_iv"
-                  ? {"type":"range_usd","min_usd":0.055055,"max_usd":0.115115,"format":{"suffix":"/second"}}
-                  : {"type":"range_usd","min_usd":0.0143,"max_usd":0.1716,"format":{"suffix":"/second"}}
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        engine: dict,
-        speech: dict,
-        custom_avatar_id: str = "",
-        resolution: str = "1080p",
-        aspect_ratio: str = "auto",
-        background_color: str = "",
-        seed: int = 0,
-    ) -> IO.NodeOutput:
-        avatar_id, engine_type = await _resolve_avatar(cls, engine["avatar"], custom_avatar_id, engine["engine"])
-        payload = {
-            "type": "avatar",
-            "avatar_id": avatar_id,
-            "resolution": resolution,
-            "aspect_ratio": aspect_ratio,
-            "title": "ComfyUI Avatar Video",
-        }
-        if engine_type:
-            payload["engine"] = {"type": engine_type}
-        background_color = background_color.strip()
-        if background_color:
-            if not background_color.startswith("#"):
-                raise ValueError("background_color must be a hex color code like '#00ff00'.")
-            payload["background"] = {"type": "color", "value": background_color}
-        await _apply_speech_source(cls, payload, speech, require_voice=False)
-        video = await _create_and_poll_video(cls, _VIDEOS_PATH, payload, max_poll_attempts=480)
-        return IO.NodeOutput(await download_url_to_video_output(video["video_url"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HeyGenCreateAvatarNode(IO.ComfyNode):
@@ -585,69 +349,12 @@ class HeyGenCreateAvatarNode(IO.ComfyNode):
                 ),
                 IO.Image.Output(display_name="preview"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["source"]),
-                expr="""{"type":"usd","usd": widgets.source = "photo" ? 1.8876 : 1.43}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        source: dict,
-    ) -> IO.NodeOutput:
-        payload: dict = {"name": "ComfyUI Avatar"}
-        if source["source"] == "photo":
-            image = downscale_image_tensor_by_max_side(source["identity_photo"], max_side=2000)
-            image_url = await upload_image_to_comfyapi(cls, image, mime_type="image/png", total_pixels=None)
-            payload["type"] = "photo"
-            payload["file"] = {"type": "url", "url": image_url}
-        else:
-            validate_string(source["prompt"], strip_whitespace=True, min_length=1, max_length=1000)
-            payload["type"] = "prompt"
-            payload["prompt"] = source["prompt"]
-            ref_tensors = [t for t in (source.get("reference_images") or {}).values() if t is not None]
-            if ref_tensors:
-                n_images = sum(get_number_of_images(t) for t in ref_tensors)
-                if n_images > 3:
-                    raise ValueError(f"HeyGen accepts at most 3 reference images; got {n_images}.")
-                scaled = [downscale_image_tensor_by_max_side(t, max_side=2000) for t in ref_tensors]
-                ref_urls = await upload_images_to_comfyapi(
-                    cls, scaled, max_images=3, mime_type="image/png", total_pixels=None
-                )
-                payload["reference_images"] = [{"type": "url", "url": u} for u in ref_urls]
-        created = await sync_op_raw(
-            cls,
-            ApiEndpoint(path=_AVATARS_PATH, method="POST"),
-            data=payload,
-        )
-        look_id = ((created.get("data") or {}).get("avatar_item") or {}).get("id")
-        if not look_id:
-            raise ValueError(f"HeyGen did not return an avatar: {created}")
-        final = await poll_op_raw(
-            cls,
-            ApiEndpoint(path=f"{_LOOKS_PATH}/{look_id}"),
-            # A missing status means the look needed no training and is ready.
-            status_extractor=lambda r: (r.get("data") or {}).get("status") or "completed",
-            failed_statuses=["failed", "pending_consent"],
-            poll_interval=5.0,
-        )
-        data = final["data"]
-        if data.get("preview_image_url"):
-            preview = await download_url_to_image_tensor(data["preview_image_url"])
-        else:
-            preview = torch.zeros(1, 64, 64, 3)
-        PromptServer.instance.send_progress_text(
-            f"Please save the avatar_id for reuse.\n\navatar_id: {look_id}",
-            cls.hidden.unique_id,
-        )
-        return IO.NodeOutput(look_id, preview)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HeyGenVideoTranslateNode(IO.ComfyNode):
@@ -702,59 +409,12 @@ class HeyGenVideoTranslateNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["mode", "translate_audio_only"]),
-                expr="""{"type":"usd","usd": widgets.mode = "precision" ? 0.03575 """
-                """: widgets.translate_audio_only = true ? 0.013585 : 0.019305,"""
-                """"format":{"suffix":"/second"}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        video: Input.Video,
-        output_language: str,
-        mode: str,
-        translate_audio_only: bool = False,
-        speaker_count: int = 0,
-        seed: int = 0,
-    ) -> IO.NodeOutput:
-        video_url = await upload_video_to_comfyapi(cls, video)
-        payload = {
-            "video": {"type": "url", "url": video_url},
-            "output_languages": [output_language],
-            "mode": mode,
-            "translate_audio_only": translate_audio_only,
-            "title": "ComfyUI Video Translate",
-        }
-        if speaker_count > 0:
-            payload["speaker_num"] = speaker_count
-        created = await sync_op_raw(
-            cls,
-            ApiEndpoint(path=_TRANSLATIONS_PATH, method="POST"),
-            data=payload,
-        )
-        translation_ids = (created.get("data") or {}).get("video_translation_ids") or []
-        if not translation_ids:
-            raise ValueError(f"HeyGen did not return a translation ID: {created}")
-        final = await poll_op_raw(
-            cls,
-            ApiEndpoint(path=f"{_TRANSLATIONS_PATH}/{translation_ids[0]}"),
-            status_extractor=lambda r: (r.get("data") or {}).get("status"),
-            queued_statuses=["pending"],
-            poll_interval=5.0,
-        )
-        data = final["data"]
-        if not data.get("video_url"):
-            raise ValueError(f"HeyGen returned no video_url for translation {translation_ids[0]}.")
-        return IO.NodeOutput(await download_url_to_video_output(data["video_url"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HeyGenTextToSpeechNode(IO.ComfyNode):
@@ -814,45 +474,12 @@ class HeyGenTextToSpeechNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Audio.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.00095381,"format":{"approximate":true,"suffix":"/second"}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        text: str,
-        voice: str,
-        custom_voice_id: str = "",
-        speed: float = 1.0,
-        ssml: bool = False,
-        seed: int = 0,
-    ) -> IO.NodeOutput:
-        validate_string(text, strip_whitespace=True, min_length=1, max_length=5000)
-        payload = {
-            "text": text,
-            "voice_id": custom_voice_id.strip() or HEYGEN_VOICE_TTS_MAP[voice],
-            "speed": round(speed, 2),
-        }
-        if ssml:
-            payload["input_type"] = "ssml"
-        response = await sync_op_raw(
-            cls,
-            ApiEndpoint(path=_SPEECH_PATH, method="POST"),
-            data=payload,
-        )
-        audio_url = (response.get("data") or {}).get("audio_url")
-        if not audio_url:
-            raise ValueError(f"HeyGen did not return an audio_url: {response}")
-        audio_bytes = await download_url_as_bytesio(audio_url)
-        return IO.NodeOutput(audio_bytes_to_audio_input(audio_bytes.getvalue()))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HeyGenReferenceToVideoNode(IO.ComfyNode):
@@ -960,47 +587,7 @@ class HeyGenReferenceToVideoNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(
-                    widgets=["model", "model.duration", "model.resolution", "model.auto_duration"],
-                    input_groups=["model.reference_images", "model.reference_videos"],
-                ),
-                expr="""
-                (
-                  $dur := $lookup(widgets, "model.duration");
-                  $res := $lookup(widgets, "model.resolution");
-                  $auto := $lookup(widgets, "model.auto_duration") = "enabled";
-                  $imgsRaw := $lookup(inputGroups, "model.reference_images");
-                  $imgs := $imgsRaw ? $imgsRaw : 0;
-                  $vidsRaw := $lookup(inputGroups, "model.reference_videos");
-                  $vids := $vidsRaw ? $vidsRaw : 0;
-                  $rate := $lookup({"480p": 0.0286, "768p": 0.05005, "1080p": 0.10725, "2k": 0.10725}, $res);
-                  $refRate := $lookup({"480p": 0.03575, "768p": 0.0715, "1080p": 0.1144, "2k": 0.13585}, $res);
-                  $extraImgs := $imgs > 2 ? ($imgs - 2) * 0.0572 : 0;
-                  ($imgs + $vids) > 0
-                    ? (
-                        ($auto or $vids > 0)
-                          ? {
-                              "type":"range_usd",
-                              "min_usd": $refRate * ($auto ? 8 : $dur) + $extraImgs,
-                              "max_usd": $refRate * (($auto ? 15 : $dur) + ($vids > 0 ? 15 : 0)) + $extraImgs
-                            }
-                          : {"type":"usd","usd": $refRate * $dur + $extraImgs}
-                      )
-                    : (
-                        $auto
-                          ? {"type":"range_usd","min_usd": $rate * 8, "max_usd": $rate * 30}
-                          : {"type":"usd","usd": $rate * $dur}
-                      )
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
@@ -1008,58 +595,8 @@ class HeyGenReferenceToVideoNode(IO.ComfyNode):
         return True
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        reference_images = model.get("reference_images", {})
-        reference_videos = model.get("reference_videos", {})
-        reference_audios = model.get("reference_audios", {})
-        if reference_audios and not (reference_images or reference_videos):
-            raise ValueError("Reference audio requires at least one reference image or video.")
-        if model["resolution"] in ("1080p", "2k") and model["aspect_ratio"] not in ("16:9", "9:16"):
-            if model["aspect_ratio"] != "auto" or reference_images or reference_videos:
-                raise ValueError("1080p and 2k resolutions require the 16:9 or 9:16 aspect ratio.")
-        auto_duration = model.get("auto_duration") == "enabled"
-        if (reference_images or reference_videos) and not auto_duration and model["duration"] > 15:
-            raise ValueError("Durations above 15 seconds are not available with reference images or videos.")
-        for key, image in reference_images.items():
-            if get_number_of_images(image) != 1:
-                raise ValueError(f"Reference image input '{key}' must contain exactly one image, not a batch.")
-            validate_image_aspect_ratio(image, (1, 4), (4, 1), strict=False)
-        prompt = _rewrite_reference_tags(
-            model["prompt"],
-            {"image": len(reference_images), "video": len(reference_videos), "audio": len(reference_audios)},
-        )
-        validate_string(prompt, strip_whitespace=True, min_length=1, max_length=16000)
-        payload = {
-            "model": model["model"],
-            "mode": "reference_to_video" if reference_images or reference_videos else "text_to_video",
-            "prompt": prompt,
-            "duration": "auto" if auto_duration else model["duration"],
-            "resolution": model["resolution"],
-            "seed": model["seed"],
-        }
-        if model["aspect_ratio"] != "auto":
-            payload["aspect_ratio"] = model["aspect_ratio"]
-        if reference_images:
-            urls = await upload_images_to_comfyapi(
-                cls, list(reference_images.values()), max_images=9, mime_type="image/png"
-            )
-            payload["reference_images"] = [{"type": "url", "url": u} for u in urls]
-        if reference_videos:
-            payload["reference_videos"] = [
-                {"type": "url", "url": await upload_video_to_comfyapi(cls, v)} for v in reference_videos.values()
-            ]
-        if reference_audios:
-            payload["reference_audio"] = [
-                {
-                    "type": "url",
-                    "url": await upload_audio_to_comfyapi(
-                        cls, a, container_format="mp3", codec_name="libmp3lame", mime_type="audio/mpeg"
-                    ),
-                }
-                for a in reference_audios.values()
-            ]
-        video = await _create_and_poll_video(cls, _MODEL_VIDEOS_PATH, payload, max_poll_attempts=480)
-        return IO.NodeOutput(await download_url_to_video_output(video["video_url"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HeyGenImageToVideoNode(IO.ComfyNode):
@@ -1127,27 +664,7 @@ class HeyGenImageToVideoNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(
-                    widgets=["model", "model.duration", "model.resolution", "model.auto_duration"]
-                ),
-                expr="""
-                (
-                  $dur := $lookup(widgets, "model.duration");
-                  $res := $lookup(widgets, "model.resolution");
-                  $rate := $lookup({"480p": 0.0286, "768p": 0.05005, "1080p": 0.10725, "2k": 0.10725}, $res);
-                  $lookup(widgets, "model.auto_duration") = "enabled"
-                    ? {"type":"range_usd","min_usd": $rate * 8, "max_usd": $rate * 30}
-                    : {"type":"usd","usd": $rate * $dur}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
@@ -1155,47 +672,8 @@ class HeyGenImageToVideoNode(IO.ComfyNode):
         return True
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        validate_string(model["prompt"], strip_whitespace=True, min_length=1, max_length=16000)
-        if get_number_of_images(model["image"]) != 1:
-            raise ValueError("The image input must contain exactly one image, not a batch.")
-        validate_image_aspect_ratio(model["image"], (1, 4), (4, 1), strict=False)
-        image_url = await upload_image_to_comfyapi(cls, model["image"], mime_type="image/png")
-        payload = {
-            "model": model["model"],
-            "mode": "image_to_video",
-            "prompt": model["prompt"],
-            "image": {"type": "url", "url": image_url},
-            "duration": "auto" if model.get("auto_duration") == "enabled" else model["duration"],
-            "resolution": model["resolution"],
-            "seed": model["seed"],
-        }
-        video = await _create_and_poll_video(cls, _MODEL_VIDEOS_PATH, payload, max_poll_attempts=480)
-        return IO.NodeOutput(await download_url_to_video_output(video["video_url"]))
-
-
-async def _upload_voice_recording(cls: type[IO.ComfyNode], audio: Input.Audio) -> str:
-    sample_rate = audio["sample_rate"]
-    return await upload_audio_to_comfyapi(
-        cls,
-        {"waveform": audio["waveform"][..., : 180 * sample_rate], "sample_rate": sample_rate},
-        container_format="mp3",
-        codec_name="libmp3lame",
-        mime_type="audio/mpeg",
-    )
-
-
-async def _synthesize_speech(cls: type[IO.ComfyNode], path: str, payload: dict) -> IO.NodeOutput:
-    response = await sync_op_raw(
-        cls,
-        ApiEndpoint(path=path, method="POST"),
-        data=payload,
-    )
-    audio_url = (response.get("data") or {}).get("audio_url")
-    if not audio_url:
-        raise ValueError(f"HeyGen did not return an audio_url: {response}")
-    audio_bytes = await download_url_as_bytesio(audio_url)
-    return IO.NodeOutput(audio_bytes_to_audio_input(audio_bytes.getvalue()))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HeyGenVoiceCloneNode(IO.ComfyNode):
@@ -1236,54 +714,13 @@ class HeyGenVoiceCloneNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.String.Output(display_name="voice_id")],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(expr="""{"type":"usd","usd":0}"""),
+            hidden=[IO.Hidden.unique_id],
             is_deprecated=True,
         )
 
     @classmethod
-    async def execute(
-        cls,
-        audio: Input.Audio,
-        language: str,
-        similarity: str,
-        remove_background_noise: bool,
-        seed: int,
-    ) -> IO.NodeOutput:
-        payload = {
-            "mode": "instant",
-            "name": "ComfyUI Voice",
-            "audio": [{"type": "url", "url": await _upload_voice_recording(cls, audio)}],
-            "similarity": similarity,
-            "remove_background_noise": remove_background_noise,
-        }
-        if language != "auto":
-            payload["language"] = HEYGEN_VOICE_LANGUAGES[language]
-        created = await sync_op_raw(
-            cls,
-            ApiEndpoint(path=_MODEL_VOICES_PATH, method="POST"),
-            data=payload,
-        )
-        voice_id = (created.get("data") or {}).get("voice_id")
-        if not voice_id:
-            raise ValueError(f"HeyGen did not return a voice_id: {created}")
-        final = await poll_op_raw(
-            cls,
-            ApiEndpoint(path=f"{_MODEL_VOICES_PATH}/{voice_id}"),
-            status_extractor=lambda r: (r.get("data") or {}).get("status"),
-            completed_statuses=["active", "failed"],
-            poll_interval=2.0,
-        )
-        if final["data"]["status"].strip().lower() == "failed":
-            raise ValueError(
-                f"HeyGen could not create a voice from this recording ({final['data'].get('failure_reason')})."
-            )
-        return IO.NodeOutput(voice_id)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 def _speech_text_inputs() -> list:
@@ -1343,31 +780,12 @@ class HeyGenVoiceTextToSpeechNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Audio.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_VOICE_TTS_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        voice_id = model["voice_id"].strip()
-        if not voice_id:
-            raise ValueError("Enter a HeyGen voice_id.")
-        text = model["text"].strip()
-        validate_string(text, field_name="text", min_length=1, max_length=5000)
-        payload = {
-            "model": model["model"],
-            "voice_id": voice_id,
-            "text": text,
-            "expressiveness_boost": model["expressiveness_boost"],
-        }
-        if model["language"] != "auto":
-            payload["language"] = HEYGEN_VOICE_LANGUAGES[model["language"]]
-        return await _synthesize_speech(cls, _MODEL_TTS_PATH, payload)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 def _clone_tts_inputs() -> list:
@@ -1420,32 +838,12 @@ class HeyGenVoiceCloneTextToSpeechNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Audio.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_VOICE_TTS_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        text = model["text"].strip()
-        validate_string(text, field_name="text", min_length=1, max_length=5000)
-        payload = {
-            "model": model["model"],
-            "reference_audio": {"type": "url", "url": await _upload_voice_recording(cls, model["audio"])},
-            "similarity": model["similarity"],
-            "remove_background_noise": model["remove_background_noise"],
-            "text": text,
-            "expressiveness_boost": model["expressiveness_boost"],
-        }
-        if model["recording_language"] != "auto":
-            payload["reference_language"] = HEYGEN_VOICE_LANGUAGES[model["recording_language"]]
-        if model["language"] != "auto":
-            payload["language"] = HEYGEN_VOICE_LANGUAGES[model["language"]]
-        return await _synthesize_speech(cls, _MODEL_CLONE_TTS_PATH, payload)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 def _avatar6_reference_inputs() -> list:
@@ -1513,83 +911,12 @@ class HeyGenAvatar6ReferenceToVideoNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution"]),
-                expr="""
-                (
-                  $res := $lookup(widgets, "model.resolution");
-                  $rate := widgets.model = "heygen-avatar-6-turbo"
-                    ? ($res = "2k" ? 0.125125 : 0.0715)
-                    : ($res = "2k" ? 0.20735 : 0.143);
-                  {"type":"usd","usd": $rate,"format":{"suffix":"/second"}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        image = model.get("image")
-        video = model.get("video")
-        if image is None and video is None:
-            raise ValueError("Connect an image, a video, or both.")
-        if image is not None and get_number_of_images(image) != 1:
-            raise ValueError("The image input must contain exactly one image, not a batch.")
-        if video is not None:
-            validate_video_duration(video, min_duration=2)
-            if video.get_duration() > 30:
-                video = video.as_trimmed(start_time=0, duration=30)
-        validate_audio_duration(model["audio"], min_duration=1.5, max_duration=600)
-        validate_string(model["motion_prompt"], field_name="motion_prompt", max_length=1200)
-        payload = {
-            "model": model["model"],
-            "resolution": model["resolution"],
-            "motion_expressiveness": model["motion_expressiveness"],
-        }
-        if model["aspect_ratio"] != "auto":
-            payload["output_width"], payload["output_height"] = _AVATAR6_SIZES[model["resolution"]][model["aspect_ratio"]]
-        if model["motion_prompt"].strip():
-            payload["motion_prompt"] = model["motion_prompt"]
-        if image is not None:
-            payload["reference_images"] = [
-                {"type": "url", "url": await upload_image_to_comfyapi(cls, image, mime_type="image/png")}
-            ]
-        if video is not None:
-            payload["reference_videos"] = [{"type": "url", "url": await upload_video_to_comfyapi(cls, video)}]
-        payload["audio"] = {
-            "type": "url",
-            "url": await upload_audio_to_comfyapi(
-                cls, model["audio"], container_format="mp3", codec_name="libmp3lame", mime_type="audio/mpeg"
-            ),
-        }
-        try:
-            created = await sync_op_raw(cls, ApiEndpoint(path=_MODEL_AVATARS_PATH, method="POST"), data=payload)
-        except Exception as e:
-            if "realistic humans" in str(e):
-                raise ValueError(
-                    "HeyGen Avatar 6 does not accept reference videos of realistic people. Use a video of an "
-                    "animated or stylized character, or connect a photo of the person to the image input instead."
-                ) from e
-            if "reference_videos[0] is too large" in str(e):
-                raise ValueError("The reference video is larger than 50 MB; use a shorter or lower-resolution clip.") from e
-            raise
-        video_id = (created.get("data") or {}).get("video_id")
-        if not video_id:
-            raise ValueError(f"HeyGen did not return a video_id: {created}")
-        final = await poll_op_raw(
-            cls,
-            ApiEndpoint(path=f"{_MODEL_VIDEOS_PATH}/{video_id}"),
-            status_extractor=lambda r: (r.get("data") or {}).get("status"),
-            poll_interval=5.0,
-            max_poll_attempts=1440,
-        )
-        return IO.NodeOutput(await download_url_to_video_output(final["data"]["video_url"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HeyGenAvatar6IdentityToVideoNode(IO.ComfyNode):
@@ -1700,57 +1027,12 @@ class HeyGenAvatar6IdentityToVideoNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "resolution"]),
-                expr="""
-                (
-                  $rate := widgets.model = "heygen-avatar-6-turbo"
-                    ? (widgets.resolution = "2k" ? 0.125125 : 0.0715)
-                    : (widgets.resolution = "2k" ? 0.20735 : 0.143);
-                  {"type":"usd","usd": $rate,"format":{"suffix":"/second"}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        avatar: dict,
-        speech: dict,
-        resolution: str,
-        aspect_ratio: str,
-        motion_prompt: str,
-        motion_expressiveness: str,
-        seed: int,
-    ) -> IO.NodeOutput:
-        if avatar["avatar"] == "custom avatar":
-            avatar_id = avatar["custom_avatar_id"].strip()
-            if not avatar_id:
-                raise ValueError("Enter a HeyGen avatar look ID in custom_avatar_id.")
-        else:
-            avatar_id = HEYGEN_AVATAR_MAP[avatar["avatar"]][0]
-        if speech["speech"] == "audio":
-            validate_audio_duration(speech["audio"], min_duration=0.5, max_duration=600)
-        payload = {
-            "type": "avatar",
-            "avatar_id": avatar_id,
-            "engine": {"type": model, "motion_expressiveness": motion_expressiveness},
-            "resolution": resolution,
-            "aspect_ratio": aspect_ratio,
-        }
-        if motion_prompt.strip():
-            payload["motion_prompt"] = motion_prompt
-        await _apply_speech_source(cls, payload, speech, require_voice=False)
-        video = await _create_and_poll_video(cls, _VIDEOS_PATH, payload, max_poll_attempts=1440)
-        return IO.NodeOutput(await download_url_to_video_output(video["video_url"]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 def _decision_inputs() -> list:
@@ -1776,63 +1058,6 @@ def _decision_inputs() -> list:
             tooltip="The text the question is about, such as a prompt or an LLM response.",
         ),
     ]
-
-
-async def _run_decision(
-    cls: type[IO.ComfyNode],
-    model: str,
-    question: dict,
-    text: str,
-    images: IO.Autogrow.Type,
-    audio: Input.Audio | None,
-    video: Input.Video | None,
-) -> dict:
-    validate_string(question["instructions"], field_name="question", min_length=1, max_length=5000)
-    validate_string(text, field_name="text", max_length=20000)
-    image_tensors = [image for image in images.values() if image is not None]
-    n_images = sum(get_number_of_images(image) for image in image_tensors)
-    if n_images > _DECISION_MAX_IMAGES:
-        raise ValueError(f"HeyGen Decision takes up to {_DECISION_MAX_IMAGES} images; got {n_images}.")
-    if not text.strip() and not n_images and audio is None and video is None:
-        raise ValueError("Connect text, an image, audio or video for the question to be about.")
-    if video is not None:
-        validate_video_duration(video, max_duration=60)
-    if audio is not None:
-        validate_audio_duration(audio, max_duration=1800)
-    assets = {}
-    legend = []
-    if n_images:
-        urls = await upload_images_to_comfyapi(
-            cls, image_tensors, max_images=_DECISION_MAX_IMAGES, mime_type="image/png"
-        )
-        assets["images"] = {f"image_{i}": {"type": "url", "url": url} for i, url in enumerate(urls, 1)}
-        legend.append(
-            f"{n_images} images are attached, numbered image_1 to image_{n_images} in the order they are given."
-            if n_images > 1
-            else "1 image is attached: image_1."
-        )
-    if video is not None:
-        video = downscale_video_to_max_pixels(video, 1280 * 720)
-        assets["videos"] = {"video_1": {"type": "url", "url": await upload_video_to_comfyapi(cls, video)}}
-        legend.append("1 video is attached: video_1.")
-    if audio is not None:
-        assets["audios"] = {"audio_1": {"type": "url", "url": await upload_audio_to_comfyapi(cls, audio)}}
-        legend.append("1 audio clip is attached: audio_1.")
-    state = [text] if text.strip() else []
-    if legend:
-        state.append(" ".join(legend))
-    payload = {"model": model, "state": "\n\n".join(state), "questions": {"decision": question}}
-    if assets:
-        payload["assets"] = assets
-    response = await sync_op_raw(
-        cls,
-        ApiEndpoint(path=_MODEL_DECISIONS_PATH, method="POST"),
-        data=payload,
-    )
-    answer = ((response.get("data") or {}).get("answers") or {}).get("decision")
-    if not answer:
-        raise ValueError(f"HeyGen did not return an answer: {response}")
-    return answer
 
 
 class HeyGenDecisionYesNo(IO.ComfyNode):
@@ -1872,57 +1097,12 @@ class HeyGenDecisionYesNo(IO.ComfyNode):
                 IO.String.Output(display_name="answer"),
                 IO.Float.Output(display_name="probability"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_DECISION_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        question: str,
-        threshold: float,
-        images: IO.Autogrow.Type,
-        text: str = "",
-        audio_1: Input.Audio | None = None,
-        video_1: Input.Video | None = None,
-    ) -> IO.NodeOutput:
-        answer = await _run_decision(
-            cls, model, {"type": "noul", "instructions": question}, text, images, audio_1, video_1
-        )
-        probability = answer["noul"]
-        result = probability >= threshold
-        verdict = "yes" if result else "no"
-        PromptServer.instance.send_progress_text(f"{verdict} · {probability:.2f}", cls.hidden.unique_id)
-        return IO.NodeOutput(result, verdict, probability)
-
-
-def _parse_decision_options(options: str) -> list[str]:
-    names: list[str] = []
-    folded: dict[tuple[str, ...], str] = {}
-    for number, line in enumerate(options.splitlines(), 1):
-        name = line.strip()
-        if not name:
-            continue
-        if len(name) > 128:
-            raise ValueError(f"The option on line {number} is longer than 128 characters.")
-        if not name.isprintable():
-            raise ValueError(f"The option on line {number} contains an invisible or control character.")
-        if name in names:
-            raise ValueError(f"The option '{name}' is listed twice.")
-        key = tuple(map(str.casefold, name))
-        if key in folded:
-            raise ValueError(f"The options '{folded[key]}' and '{name}' differ only in letter case.")
-        folded[key] = name
-        names.append(name)
-    if not 2 <= len(names) <= 255:
-        raise ValueError(f"Give 2 to 255 options, one per line. Got {len(names)}.")
-    return names
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HeyGenDecisionChoice(IO.ComfyNode):
@@ -1962,40 +1142,12 @@ class HeyGenDecisionChoice(IO.ComfyNode):
                 ),
                 IO.Float.Output(display_name="confidence"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_DECISION_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        question: str,
-        options: str,
-        images: IO.Autogrow.Type,
-        text: str = "",
-        audio_1: Input.Audio | None = None,
-        video_1: Input.Video | None = None,
-    ) -> IO.NodeOutput:
-        names = _parse_decision_options(options)
-        answer = await _run_decision(
-            cls,
-            model,
-            {"type": "choice", "instructions": question, "criteria": {name: "" for name in names}},
-            text,
-            images,
-            audio_1,
-            video_1,
-        )
-        choice = answer["choice"]
-        confidence = answer["probabilities"][choice]
-        PromptServer.instance.send_progress_text(f"{choice} · {confidence:.2f}", cls.hidden.unique_id)
-        return IO.NodeOutput(choice, names.index(choice), confidence)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HeyGenDecisionScore(IO.ComfyNode):
@@ -2032,41 +1184,12 @@ class HeyGenDecisionScore(IO.ComfyNode):
                 IO.Boolean.Output(display_name="result"),
                 IO.Float.Output(display_name="score"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_DECISION_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        question: str,
-        threshold: float,
-        images: IO.Autogrow.Type,
-        text: str = "",
-        audio_1: Input.Audio | None = None,
-        video_1: Input.Video | None = None,
-    ) -> IO.NodeOutput:
-        answer = await _run_decision(
-            cls,
-            model,
-            {"type": "score", "instructions": question, "criteria": [str(i) for i in range(1, 11)]},
-            text,
-            images,
-            audio_1,
-            video_1,
-        )
-        score = answer["score"] + 1
-        result = score >= threshold
-        PromptServer.instance.send_progress_text(
-            f"{score:.1f} / 10 · {'pass' if result else 'fail'}", cls.hidden.unique_id
-        )
-        return IO.NodeOutput(result, score)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class HeyGenExtension(ComfyExtension):

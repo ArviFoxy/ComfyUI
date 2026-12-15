@@ -1,79 +1,6 @@
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
-from comfy_api_nodes.apis.vidu import (
-    FrameSetting,
-    SubjectReference,
-    TaskCreationRequest,
-    TaskCreationResponse,
-    TaskExtendCreationRequest,
-    TaskMultiFrameCreationRequest,
-    TaskResult,
-    TaskStatusResponse,
-)
-from comfy_api_nodes.util import (
-    ApiEndpoint,
-    download_url_to_video_output,
-    get_number_of_images,
-    poll_op,
-    sync_op,
-    upload_audio_to_comfyapi,
-    upload_image_to_comfyapi,
-    upload_images_to_comfyapi,
-    upload_video_to_comfyapi,
-    validate_audio_duration,
-    validate_image_aspect_ratio,
-    validate_image_dimensions,
-    validate_images_aspect_ratio_closeness,
-    validate_string,
-    validate_video_duration,
-)
-
-VIDU_TEXT_TO_VIDEO = "/proxy/vidu/text2video"
-VIDU_IMAGE_TO_VIDEO = "/proxy/vidu/img2video"
-VIDU_REFERENCE_VIDEO = "/proxy/vidu/reference2video"
-VIDU_START_END_VIDEO = "/proxy/vidu/start-end2video"
-VIDU_GET_GENERATION_STATUS = "/proxy/vidu/tasks/%s/creations"
-
-VIDU_Q4_MODELS = {"Vidu Q4 Preview": "viduq4-preview"}
-
-
-async def execute_task(
-    cls: type[IO.ComfyNode],
-    vidu_endpoint: str,
-    payload: TaskCreationRequest | TaskExtendCreationRequest | TaskMultiFrameCreationRequest,
-    max_poll_attempts: int = 480,
-) -> list[TaskResult]:
-    task_creation_response = await sync_op(
-        cls,
-        endpoint=ApiEndpoint(path=vidu_endpoint, method="POST"),
-        response_model=TaskCreationResponse,
-        data=payload,
-    )
-    if task_creation_response.state == "failed":
-        raise RuntimeError(f"Vidu request failed. Code: {task_creation_response.code}")
-    response = await poll_op(
-        cls,
-        ApiEndpoint(path=VIDU_GET_GENERATION_STATUS % task_creation_response.task_id),
-        response_model=TaskStatusResponse,
-        status_extractor=lambda r: r.state,
-        progress_extractor=lambda r: r.progress,
-        completed_statuses=["success", "failed"],
-        max_poll_attempts=max_poll_attempts,
-    )
-    if response.state == "failed":
-        blocked = ", ".join(
-            f"{r.content_type} {r.index + 1}" for r in response.blocked_resources or [] if r.index is not None
-        )
-        raise RuntimeError(
-            f"Vidu task {task_creation_response.task_id} failed: {response.err_code}"
-            + (f" (blocked: {blocked})" if blocked else "")
-        )
-    if not response.creations:
-        raise RuntimeError(
-            f"Vidu request does not contain results. State: {response.state}, Error Code: {response.err_code}"
-        )
-    return response.creations
+from comfy_api.latest import IO, ComfyExtension
 
 
 class ViduTextToVideoNode(IO.ComfyNode):
@@ -137,41 +64,12 @@ class ViduTextToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.4}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        prompt: str,
-        duration: int,
-        seed: int,
-        aspect_ratio: str,
-        resolution: str,
-        movement_amplitude: str,
-    ) -> IO.NodeOutput:
-        if not prompt:
-            raise ValueError("The prompt field is required and cannot be empty.")
-        payload = TaskCreationRequest(
-            model=model,
-            prompt=prompt,
-            duration=duration,
-            seed=seed,
-            aspect_ratio=aspect_ratio,
-            resolution=resolution,
-            movement_amplitude=movement_amplitude,
-        )
-        results = await execute_task(cls, VIDU_TEXT_TO_VIDEO, payload)
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class ViduImageToVideoNode(IO.ComfyNode):
@@ -235,47 +133,12 @@ class ViduImageToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.4}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        image: Input.Image,
-        prompt: str,
-        duration: int,
-        seed: int,
-        resolution: str,
-        movement_amplitude: str,
-    ) -> IO.NodeOutput:
-        if get_number_of_images(image) > 1:
-            raise ValueError("Only one input image is allowed.")
-        validate_image_aspect_ratio(image, (1, 4), (4, 1))
-        payload = TaskCreationRequest(
-            model=model,
-            prompt=prompt,
-            duration=duration,
-            seed=seed,
-            resolution=resolution,
-            movement_amplitude=movement_amplitude,
-        )
-        payload.images = await upload_images_to_comfyapi(
-            cls,
-            image,
-            max_images=1,
-            mime_type="image/png",
-        )
-        results = await execute_task(cls, VIDU_IMAGE_TO_VIDEO, payload)
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class ViduReferenceVideoNode(IO.ComfyNode):
@@ -343,54 +206,12 @@ class ViduReferenceVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.4}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        images: Input.Image,
-        prompt: str,
-        duration: int,
-        seed: int,
-        aspect_ratio: str,
-        resolution: str,
-        movement_amplitude: str,
-    ) -> IO.NodeOutput:
-        if not prompt:
-            raise ValueError("The prompt field is required and cannot be empty.")
-        a = get_number_of_images(images)
-        if a > 7:
-            raise ValueError("Too many images, maximum allowed is 7.")
-        for image in images:
-            validate_image_aspect_ratio(image, (1, 4), (4, 1))
-            validate_image_dimensions(image, min_width=128, min_height=128)
-        payload = TaskCreationRequest(
-            model=model,
-            prompt=prompt,
-            duration=duration,
-            seed=seed,
-            aspect_ratio=aspect_ratio,
-            resolution=resolution,
-            movement_amplitude=movement_amplitude,
-        )
-        payload.images = await upload_images_to_comfyapi(
-            cls,
-            images,
-            max_images=7,
-            mime_type="image/png",
-        )
-        results = await execute_task(cls, VIDU_REFERENCE_VIDEO, payload)
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class ViduStartEndToVideoNode(IO.ComfyNode):
@@ -457,44 +278,12 @@ class ViduStartEndToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.4}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        first_frame: Input.Image,
-        end_frame: Input.Image,
-        prompt: str,
-        duration: int,
-        seed: int,
-        resolution: str,
-        movement_amplitude: str,
-    ) -> IO.NodeOutput:
-        validate_images_aspect_ratio_closeness(first_frame, end_frame, min_rel=0.8, max_rel=1.25, strict=False)
-        payload = TaskCreationRequest(
-            model=model,
-            prompt=prompt,
-            duration=duration,
-            seed=seed,
-            resolution=resolution,
-            movement_amplitude=movement_amplitude,
-        )
-        payload.images = [
-            (await upload_images_to_comfyapi(cls, frame, max_images=1, mime_type="image/png"))[0]
-            for frame in (first_frame, end_frame)
-        ]
-        results = await execute_task(cls, VIDU_START_END_VIDEO, payload)
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Vidu2TextToVideoNode(IO.ComfyNode):
@@ -542,51 +331,12 @@ class Vidu2TextToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["duration", "resolution"]),
-                expr="""
-                (
-                  $is1080 := widgets.resolution = "1080p";
-                  $base := $is1080 ? 0.1 : 0.075;
-                  $perSec := $is1080 ? 0.05 : 0.025;
-                  {"type":"usd","usd": $base + $perSec * (widgets.duration - 1)}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        prompt: str,
-        duration: int,
-        seed: int,
-        aspect_ratio: str,
-        resolution: str,
-        background_music: bool,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, min_length=1, max_length=2000)
-        results = await execute_task(
-            cls,
-            VIDU_TEXT_TO_VIDEO,
-            TaskCreationRequest(
-                model=model,
-                prompt=prompt,
-                duration=duration,
-                seed=seed,
-                aspect_ratio=aspect_ratio,
-                resolution=resolution,
-                bgm=background_music,
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Vidu2ImageToVideoNode(IO.ComfyNode):
@@ -642,81 +392,12 @@ class Vidu2ImageToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "duration", "resolution"]),
-                expr="""
-                (
-                  $m := widgets.model;
-                  $d := widgets.duration;
-                  $is1080 := widgets.resolution = "1080p";
-                  $contains($m, "pro-fast")
-                    ? (
-                        $base := $is1080 ? 0.08 : 0.04;
-                        $perSec := $is1080 ? 0.02 : 0.01;
-                        {"type":"usd","usd": $base + $perSec * ($d - 1)}
-                      )
-                    : $contains($m, "pro")
-                      ? (
-                          $base := $is1080 ? 0.275 : 0.075;
-                          $perSec := $is1080 ? 0.075 : 0.05;
-                          {"type":"usd","usd": $base + $perSec * ($d - 1)}
-                        )
-                      : $contains($m, "turbo")
-                        ? (
-                            $is1080
-                              ? {"type":"usd","usd": 0.175 + 0.05 * ($d - 1)}
-                              : (
-                                  $d <= 1 ? {"type":"usd","usd": 0.04}
-                                  : $d <= 2 ? {"type":"usd","usd": 0.05}
-                                  : {"type":"usd","usd": 0.05 + 0.05 * ($d - 2)}
-                                )
-                          )
-                        : {"type":"usd","usd": 0.04}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        image: Input.Image,
-        prompt: str,
-        duration: int,
-        seed: int,
-        resolution: str,
-        movement_amplitude: str,
-    ) -> IO.NodeOutput:
-        if get_number_of_images(image) > 1:
-            raise ValueError("Only one input image is allowed.")
-        validate_image_aspect_ratio(image, (1, 4), (4, 1))
-        validate_string(prompt, max_length=2000)
-        results = await execute_task(
-            cls,
-            VIDU_IMAGE_TO_VIDEO,
-            TaskCreationRequest(
-                model=model,
-                prompt=prompt,
-                duration=duration,
-                seed=seed,
-                resolution=resolution,
-                movement_amplitude=movement_amplitude,
-                images=await upload_images_to_comfyapi(
-                    cls,
-                    image,
-                    max_images=1,
-                    mime_type="image/png",
-                ),
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Vidu2ReferenceVideoNode(IO.ComfyNode):
@@ -781,77 +462,12 @@ class Vidu2ReferenceVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["audio", "duration", "resolution"]),
-                expr="""
-                (
-                  $is1080 := widgets.resolution = "1080p";
-                  $base := $is1080 ? 0.375 : 0.125;
-                  $perSec := $is1080 ? 0.05 : 0.025;
-                  $audioCost := widgets.audio = true ? 0.075 : 0;
-                  {"type":"usd","usd": $base + $perSec * (widgets.duration - 1) + $audioCost}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        subjects: IO.Autogrow.Type,
-        prompt: str,
-        audio: bool,
-        duration: int,
-        seed: int,
-        aspect_ratio: str,
-        resolution: str,
-        movement_amplitude: str,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, min_length=1, max_length=2000)
-        total_images = 0
-        for i in subjects:
-            if get_number_of_images(subjects[i]) > 3:
-                raise ValueError("Maximum number of images per subject is 3.")
-            for im in subjects[i]:
-                total_images += 1
-                validate_image_aspect_ratio(im, (1, 4), (4, 1))
-                validate_image_dimensions(im, min_width=128, min_height=128)
-        if total_images > 7:
-            raise ValueError("Too many reference images; the maximum allowed is 7.")
-        subjects_param: list[SubjectReference] = []
-        for i in subjects:
-            subjects_param.append(
-                SubjectReference(
-                    id=i,
-                    images=await upload_images_to_comfyapi(
-                        cls,
-                        subjects[i],
-                        max_images=3,
-                        mime_type="image/png",
-                        wait_label=f"Uploading reference images for {i}",
-                    ),
-                ),
-            )
-        payload = TaskCreationRequest(
-            model=model,
-            prompt=prompt,
-            audio=audio,
-            duration=duration,
-            seed=seed,
-            aspect_ratio=aspect_ratio,
-            resolution=resolution,
-            movement_amplitude=movement_amplitude,
-            subjects=subjects_param,
-        )
-        results = await execute_task(cls, VIDU_REFERENCE_VIDEO, payload)
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Vidu2StartEndToVideoNode(IO.ComfyNode):
@@ -900,78 +516,12 @@ class Vidu2StartEndToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "duration", "resolution"]),
-                expr="""
-                (
-                  $m := widgets.model;
-                  $d := widgets.duration;
-                  $is1080 := widgets.resolution = "1080p";
-                  $contains($m, "pro-fast")
-                    ? (
-                        $base := $is1080 ? 0.08 : 0.04;
-                        $perSec := $is1080 ? 0.02 : 0.01;
-                        {"type":"usd","usd": $base + $perSec * ($d - 1)}
-                      )
-                    : $contains($m, "pro")
-                      ? (
-                          $base := $is1080 ? 0.275 : 0.075;
-                          $perSec := $is1080 ? 0.075 : 0.05;
-                          {"type":"usd","usd": $base + $perSec * ($d - 1)}
-                        )
-                      : $contains($m, "turbo")
-                        ? (
-                            $is1080
-                              ? {"type":"usd","usd": 0.175 + 0.05 * ($d - 1)}
-                              : (
-                                  $d <= 2 ? {"type":"usd","usd": 0.05}
-                                  : {"type":"usd","usd": 0.05 + 0.05 * ($d - 2)}
-                                )
-                          )
-                        : {"type":"usd","usd": 0.04}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        first_frame: Input.Image,
-        end_frame: Input.Image,
-        prompt: str,
-        duration: int,
-        seed: int,
-        resolution: str,
-        movement_amplitude: str,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, max_length=2000)
-        if get_number_of_images(first_frame) > 1:
-            raise ValueError("Only one input image is allowed for `first_frame`.")
-        if get_number_of_images(end_frame) > 1:
-            raise ValueError("Only one input image is allowed for `end_frame`.")
-        validate_images_aspect_ratio_closeness(first_frame, end_frame, min_rel=0.8, max_rel=1.25, strict=False)
-        payload = TaskCreationRequest(
-            model=model,
-            prompt=prompt,
-            duration=duration,
-            seed=seed,
-            resolution=resolution,
-            movement_amplitude=movement_amplitude,
-            images=[
-                (await upload_images_to_comfyapi(cls, frame, max_images=1, mime_type="image/png"))[0]
-                for frame in (first_frame, end_frame)
-            ],
-        )
-        results = await execute_task(cls, VIDU_START_END_VIDEO, payload)
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class ViduExtendVideoNode(IO.ComfyNode):
@@ -1052,65 +602,12 @@ class ViduExtendVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.duration", "model.resolution"]),
-                expr="""
-                (
-                  $m := widgets.model;
-                  $d := $lookup(widgets, "model.duration");
-                  $res := $lookup(widgets, "model.resolution");
-                  $contains($m, "pro")
-                    ? (
-                        $base := $lookup({"720p": 0.15, "1080p": 0.3}, $res);
-                        $perSec := $lookup({"720p": 0.05, "1080p": 0.075}, $res);
-                        {"type":"usd","usd": $base + $perSec * ($d - 1)}
-                      )
-                    : (
-                        $base := $lookup({"720p": 0.075, "1080p": 0.2}, $res);
-                        $perSec := $lookup({"720p": 0.025, "1080p": 0.05}, $res);
-                        {"type":"usd","usd": $base + $perSec * ($d - 1)}
-                      )
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: dict,
-        video: Input.Video,
-        prompt: str,
-        seed: int,
-        end_frame: Input.Image | None = None,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, max_length=2000)
-        validate_video_duration(video, min_duration=4, max_duration=55)
-        image_url = None
-        if end_frame is not None:
-            validate_image_aspect_ratio(end_frame, (1, 4), (4, 1))
-            validate_image_dimensions(end_frame, min_width=128, min_height=128)
-            image_url = await upload_image_to_comfyapi(cls, end_frame, wait_label="Uploading end frame")
-        results = await execute_task(
-            cls,
-            "/proxy/vidu/extend",
-            TaskExtendCreationRequest(
-                model=model["model"],
-                prompt=prompt,
-                duration=model["duration"],
-                seed=seed,
-                resolution=model["resolution"],
-                video_url=await upload_video_to_comfyapi(cls, video, wait_label="Uploading video"),
-                images=[image_url] if image_url else None,
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 def _generate_frame_inputs(count: int) -> list:
@@ -1186,107 +683,12 @@ class ViduMultiFrameVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(
-                    widgets=[
-                        "model",
-                        "resolution",
-                        "frames",
-                        "frames.duration1",
-                        "frames.duration2",
-                        "frames.duration3",
-                        "frames.duration4",
-                        "frames.duration5",
-                        "frames.duration6",
-                        "frames.duration7",
-                        "frames.duration8",
-                        "frames.duration9",
-                    ]
-                ),
-                expr="""
-                (
-                  $m := widgets.model;
-                  $n := $number(widgets.frames);
-                  $is1080 := widgets.resolution = "1080p";
-                  $d1 := $lookup(widgets, "frames.duration1");
-                  $d2 := $lookup(widgets, "frames.duration2");
-                  $d3 := $n >= 3 ? $lookup(widgets, "frames.duration3") : 0;
-                  $d4 := $n >= 4 ? $lookup(widgets, "frames.duration4") : 0;
-                  $d5 := $n >= 5 ? $lookup(widgets, "frames.duration5") : 0;
-                  $d6 := $n >= 6 ? $lookup(widgets, "frames.duration6") : 0;
-                  $d7 := $n >= 7 ? $lookup(widgets, "frames.duration7") : 0;
-                  $d8 := $n >= 8 ? $lookup(widgets, "frames.duration8") : 0;
-                  $d9 := $n >= 9 ? $lookup(widgets, "frames.duration9") : 0;
-                  $totalDuration := $d1 + $d2 + $d3 + $d4 + $d5 + $d6 + $d7 + $d8 + $d9;
-                  $contains($m, "pro")
-                    ? (
-                        $base := $is1080 ? 0.3 : 0.15;
-                        $perSec := $is1080 ? 0.075 : 0.05;
-                        {"type":"usd","usd": $n * $base + $perSec * $totalDuration}
-                      )
-                    : (
-                        $base := $is1080 ? 0.2 : 0.075;
-                        $perSec := $is1080 ? 0.05 : 0.025;
-                        {"type":"usd","usd": $n * $base + $perSec * $totalDuration}
-                      )
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        start_image: Input.Image,
-        seed: int,
-        resolution: str,
-        frames: dict,
-    ) -> IO.NodeOutput:
-        validate_image_aspect_ratio(start_image, (1, 4), (4, 1))
-        frame_count = int(frames["frames"])
-        image_settings: list[FrameSetting] = []
-        for i in range(1, frame_count + 1):
-            validate_image_aspect_ratio(frames[f"end_image{i}"], (1, 4), (4, 1))
-            validate_string(frames[f"prompt{i}"], max_length=2000)
-        start_image_url = await upload_image_to_comfyapi(
-            cls,
-            start_image,
-            mime_type="image/png",
-            wait_label="Uploading start image",
-        )
-        for i in range(1, frame_count + 1):
-            image_settings.append(
-                FrameSetting(
-                    prompt=frames[f"prompt{i}"],
-                    key_image=await upload_image_to_comfyapi(
-                        cls,
-                        frames[f"end_image{i}"],
-                        mime_type="image/png",
-                        wait_label=f"Uploading end image({i})",
-                    ),
-                    duration=frames[f"duration{i}"],
-                )
-            )
-        results = await execute_task(
-            cls,
-            "/proxy/vidu/multiframe",
-            TaskMultiFrameCreationRequest(
-                model=model,
-                seed=seed,
-                resolution=resolution,
-                start_image=start_image_url,
-                image_settings=image_settings,
-            ),
-            max_poll_attempts=480 * frame_count,
-        )
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Vidu3TextToVideoNode(IO.ComfyNode):
@@ -1383,55 +785,12 @@ class Vidu3TextToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.duration", "model.resolution"]),
-                expr="""
-                (
-                  $res := $lookup(widgets, "model.resolution");
-                  $d := $lookup(widgets, "model.duration");
-                  $contains(widgets.model, "turbo")
-                    ? (
-                        $rate := $lookup({"720p": 0.06, "1080p": 0.08}, $res);
-                        {"type":"usd","usd": $rate * $d}
-                      )
-                    : (
-                        $rate := $lookup({"720p": 0.15, "1080p": 0.16}, $res);
-                        {"type":"usd","usd": $rate * $d}
-                      )
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: dict,
-        prompt: str,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, min_length=1, max_length=2000)
-        results = await execute_task(
-            cls,
-            VIDU_TEXT_TO_VIDEO,
-            TaskCreationRequest(
-                model=model["model"],
-                prompt=prompt,
-                duration=model["duration"],
-                seed=seed,
-                aspect_ratio=model["aspect_ratio"],
-                resolution=model["resolution"],
-                audio=model["audio"],
-            ),
-            max_poll_attempts=640,
-        )
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Vidu3ImageToVideoNode(IO.ComfyNode):
@@ -1523,57 +882,12 @@ class Vidu3ImageToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.duration", "model.resolution"]),
-                expr="""
-                (
-                  $res := $lookup(widgets, "model.resolution");
-                  $d := $lookup(widgets, "model.duration");
-                  $contains(widgets.model, "turbo")
-                    ? (
-                        $rate := $lookup({"720p": 0.06, "1080p": 0.08}, $res);
-                        {"type":"usd","usd": $rate * $d}
-                      )
-                    : (
-                        $rate := $lookup({"720p": 0.15, "1080p": 0.16, "2k": 0.2}, $res);
-                        {"type":"usd","usd": $rate * $d}
-                      )
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: dict,
-        image: Input.Image,
-        prompt: str,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_image_aspect_ratio(image, (1, 4), (4, 1))
-        validate_string(prompt, max_length=2000)
-        results = await execute_task(
-            cls,
-            VIDU_IMAGE_TO_VIDEO,
-            TaskCreationRequest(
-                model=model["model"],
-                prompt=prompt,
-                duration=model["duration"],
-                seed=seed,
-                resolution=model["resolution"],
-                audio=model["audio"],
-                images=[await upload_image_to_comfyapi(cls, image)],
-            ),
-            max_poll_attempts=720,
-        )
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Vidu3StartEndToVideoNode(IO.ComfyNode):
@@ -1662,57 +976,12 @@ class Vidu3StartEndToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.duration", "model.resolution"]),
-                expr="""
-                (
-                  $res := $lookup(widgets, "model.resolution");
-                  $d := $lookup(widgets, "model.duration");
-                  $contains(widgets.model, "turbo")
-                    ? (
-                        $rate := $lookup({"720p": 0.06, "1080p": 0.08}, $res);
-                        {"type":"usd","usd": $rate * $d}
-                      )
-                    : (
-                        $rate := $lookup({"720p": 0.15, "1080p": 0.16}, $res);
-                        {"type":"usd","usd": $rate * $d}
-                      )
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: dict,
-        first_frame: Input.Image,
-        end_frame: Input.Image,
-        prompt: str,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, max_length=2000)
-        validate_images_aspect_ratio_closeness(first_frame, end_frame, min_rel=0.8, max_rel=1.25, strict=False)
-        payload = TaskCreationRequest(
-            model=model["model"],
-            prompt=prompt,
-            duration=model["duration"],
-            seed=seed,
-            resolution=model["resolution"],
-            audio=model["audio"],
-            images=[
-                (await upload_images_to_comfyapi(cls, frame, max_images=1, mime_type="image/png"))[0]
-                for frame in (first_frame, end_frame)
-            ],
-        )
-        results = await execute_task(cls, VIDU_START_END_VIDEO, payload)
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Vidu4ImageToVideoNode(IO.ComfyNode):
@@ -1781,45 +1050,12 @@ class Vidu4ImageToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model.duration", "model.resolution"]),
-                expr="""
-                (
-                  $rate := $lookup(
-                    {"540p": 0.045, "720p": 0.095, "1080p": 0.12, "2k": 0.19, "4k": 0.39},
-                    $lookup(widgets, "model.resolution")
-                  );
-                  {"type":"usd","usd": $rate * $lookup(widgets, "model.duration")}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, image: Input.Image, model: dict) -> IO.NodeOutput:
-        validate_image_aspect_ratio(image, (1, 5), (5, 1), strict=False)
-        validate_string(model["prompt"], max_length=5000)
-        results = await execute_task(
-            cls,
-            VIDU_IMAGE_TO_VIDEO,
-            TaskCreationRequest(
-                model=VIDU_Q4_MODELS[model["model"]],
-                prompt=model["prompt"].strip(),
-                duration=model["duration"],
-                seed=model["seed"],
-                resolution=model["resolution"],
-                audio=model["audio"],
-                images=[await upload_image_to_comfyapi(cls, image, total_pixels=3840 * 2160)],
-            ),
-            max_poll_attempts=1440,
-        )
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Vidu4ReferenceVideoNode(IO.ComfyNode):
@@ -1908,69 +1144,12 @@ class Vidu4ReferenceVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model.duration", "model.resolution"]),
-                expr="""
-                (
-                  $rate := $lookup(
-                    {"540p": 0.045, "720p": 0.095, "1080p": 0.12, "2k": 0.19, "4k": 0.39},
-                    $lookup(widgets, "model.resolution")
-                  );
-                  {"type":"usd","usd": $rate * $lookup(widgets, "model.duration")}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        validate_string(model["prompt"], min_length=1, max_length=5000)
-        reference_images = list(model["reference_images"].values())
-        total_images = sum(get_number_of_images(i) for i in reference_images)
-        if total_images > 15:
-            raise ValueError(f"Too many reference images: {total_images}. The maximum is 15.")
-        for image in reference_images:
-            validate_image_aspect_ratio(image, (1, 5), (5, 1), strict=False)
-            validate_image_dimensions(image, min_width=128, min_height=128)
-        reference_audios = list(model["reference_audios"].values())
-        if reference_audios and not model["audio"]:
-            raise ValueError("Reference audio requires 'audio' to be enabled.")
-        for audio in reference_audios:
-            validate_audio_duration(audio, min_duration=3, max_duration=12)
-        payload = TaskCreationRequest(
-            model=VIDU_Q4_MODELS[model["model"]],
-            prompt=model["prompt"].strip(),
-            duration=model["duration"],
-            seed=model["seed"],
-            aspect_ratio=model["aspect_ratio"],
-            resolution=model["resolution"],
-            audio=model["audio"],
-            images=await upload_images_to_comfyapi(
-                cls,
-                reference_images,
-                max_images=15,
-                mime_type="image/png",
-                wait_label="Uploading reference images",
-            ),
-            sounds=[
-                await upload_audio_to_comfyapi(
-                    cls,
-                    audio,
-                    container_format="mp3",
-                    codec_name="libmp3lame",
-                    mime_type="audio/mpeg",
-                )
-                for audio in reference_audios
-            ],
-        )
-        results = await execute_task(cls, VIDU_REFERENCE_VIDEO, payload, max_poll_attempts=1440)
-        return IO.NodeOutput(await download_url_to_video_output(results[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class ViduExtension(ComfyExtension):

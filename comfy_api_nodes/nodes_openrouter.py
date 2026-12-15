@@ -1,47 +1,11 @@
 """API Nodes for OpenRouter chat completions: LLM text generation and image generation."""
 
-import base64
 from dataclasses import dataclass
-from io import BytesIO
 from typing import Literal
 
-import torch
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
-from comfy_api_nodes.apis.openrouter import (
-    OpenRouterChatRequest,
-    OpenRouterChatResponse,
-    OpenRouterContentBlock,
-    OpenRouterError,
-    OpenRouterImageContent,
-    OpenRouterImageData,
-    OpenRouterImageRequest,
-    OpenRouterImageResponse,
-    OpenRouterImageUrl,
-    OpenRouterMessage,
-    OpenRouterReasoningConfig,
-    OpenRouterTextContent,
-    OpenRouterVideoContent,
-    OpenRouterVideoUrl,
-    OpenRouterWebSearchOptions,
-)
-from comfy_api_nodes.util import (
-    bytesio_to_image_tensor,
-    download_url_to_image_tensor,
-    get_fs_object_size,
-    get_image_dimensions,
-    get_number_of_images,
-    pad_images_to_common_channels,
-    router_op,
-    upload_images_to_comfyapi,
-    upload_video_to_comfyapi,
-    validate_image_aspect_ratio,
-    validate_image_dimensions,
-    validate_string,
-    validate_video_duration,
-)
-
+from comfy_api.latest import IO, ComfyExtension
 
 
 Profile = Literal["standard", "reasoning", "frontier_reasoning", "always_reasoning", "perplexity", "perplexity_reasoning"]
@@ -100,7 +64,6 @@ MODELS: list[_ModelSpec] = [
     _ModelSpec("perplexity/sonar-deep-research", "perplexity_reasoning", 0.00000286, 0.00001144),
 ]
 
-_MODELS_BY_SLUG: dict[str, _ModelSpec] = {m.slug: m for m in MODELS}
 _REASONING_EFFORTS = ["off", "low", "medium", "high"]
 _ALWAYS_REASONING_EFFORTS = ["minimal", "low", "medium", "high"]
 _SEARCH_CONTEXT_SIZES = ["low", "medium", "high"]
@@ -193,141 +156,6 @@ def _build_model_options() -> list[IO.DynamicCombo.Option]:
     return [IO.DynamicCombo.Option(spec.slug, _inputs_for_model(spec)) for spec in MODELS]
 
 
-def _price_badge_jsonata() -> str:
-    rates_pairs = []
-    for spec in MODELS:
-        prompt_per_1k = spec.price_in * 1000
-        completion_per_1k = spec.price_out * 1000
-        rates_pairs.append(f'  "{spec.slug}": [{prompt_per_1k:.8g}, {completion_per_1k:.8g}]')
-    rates_block = ",\n".join(rates_pairs)
-    return (
-        "(\n"
-        "  $rates := {\n"
-        f"{rates_block}\n"
-        "  };\n"
-        "  $r := $lookup($rates, widgets.model);\n"
-        "  $r ? {\n"
-        '    "type": "list_usd",\n'
-        '    "usd": $r,\n'
-        '    "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }\n'
-        '  } : {"type": "text", "text": "Token-based"}\n'
-        ")"
-    )
-
-
-async def _build_image_blocks(
-    cls: type[IO.ComfyNode], spec: _ModelSpec, images: list[Input.Image]
-) -> list[OpenRouterImageContent]:
-    urls = await upload_images_to_comfyapi(
-        cls,
-        images,
-        max_images=spec.max_images,
-        total_pixels=2048 * 2048,
-        mime_type="image/png",
-        wait_label="Uploading reference images",
-    )
-    return [OpenRouterImageContent(image_url=OpenRouterImageUrl(url=url)) for url in urls]
-
-
-async def _build_video_blocks(cls: type[IO.ComfyNode], videos: list[Input.Video]) -> list[OpenRouterVideoContent]:
-    blocks: list[OpenRouterVideoContent] = []
-    total = len(videos)
-    for idx, video in enumerate(videos):
-        label = "Uploading reference video"
-        if total > 1:
-            label = f"{label} ({idx + 1}/{total})"
-        url = await upload_video_to_comfyapi(cls, video, wait_label=label)
-        blocks.append(OpenRouterVideoContent(video_url=OpenRouterVideoUrl(url=url)))
-    return blocks
-
-
-def _user_message(prompt: str, media_blocks: list[OpenRouterContentBlock]) -> OpenRouterMessage:
-    if not media_blocks:
-        return OpenRouterMessage(role="user", content=prompt)
-    blocks: list[OpenRouterContentBlock] = list(media_blocks)
-    blocks.append(OpenRouterTextContent(text=prompt))
-    return OpenRouterMessage(role="user", content=blocks)
-
-
-def _build_messages(
-    system_prompt: str, prompt: str, media_blocks: list[OpenRouterContentBlock]
-) -> list[OpenRouterMessage]:
-    messages: list[OpenRouterMessage] = []
-    if system_prompt:
-        messages.append(OpenRouterMessage(role="system", content=system_prompt))
-    messages.append(_user_message(prompt, media_blocks))
-    return messages
-
-
-def _build_request(
-    slug: str,
-    system_prompt: str,
-    prompt: str,
-    media_blocks: list[OpenRouterContentBlock],
-    *,
-    seed: int,
-    reasoning_effort: str | None,
-    search_context_size: str | None,
-) -> OpenRouterChatRequest:
-    reasoning_cfg: OpenRouterReasoningConfig | None = None
-    if reasoning_effort and reasoning_effort != "off":
-        # exclude=True asks providers to reason internally but not return the trace
-        reasoning_cfg = OpenRouterReasoningConfig(effort=reasoning_effort, exclude=True)
-    web_search_cfg: OpenRouterWebSearchOptions | None = None
-    if search_context_size:
-        web_search_cfg = OpenRouterWebSearchOptions(search_context_size=search_context_size)
-    return OpenRouterChatRequest(
-        model=slug,
-        messages=_build_messages(system_prompt, prompt, media_blocks),
-        seed=seed if seed > 0 else None,
-        reasoning=reasoning_cfg,
-        web_search_options=web_search_cfg,
-    )
-
-
-def _raise_on_error(error: OpenRouterError | None) -> None:
-    if error:
-        code = error.code if error.code is not None else "unknown"
-        raise ValueError(f"OpenRouter error ({code}): {error.message or 'no message'}")
-
-
-def _extract_text(response: OpenRouterChatResponse) -> str:
-    _raise_on_error(response.error)
-    if not response.choices:
-        raise ValueError("Empty response from OpenRouter (no choices).")
-    choice = response.choices[0]
-    message = choice.message
-    if not message:
-        raise ValueError("Empty response from OpenRouter (no message).")
-    if message.refusal:
-        raise ValueError(f"Model refused to respond: {message.refusal}")
-    if not message.content and choice.finish_reason == "length":
-        raise ValueError(
-            "The model used its whole output budget on reasoning and returned no text. "
-            "Try a lower reasoning_effort, a simpler prompt, or a stronger model."
-        )
-    return message.content or ""
-
-
-async def _image_data_to_tensor(cls: type[IO.ComfyNode], item: OpenRouterImageData) -> torch.Tensor:
-    if item.b64_json:
-        try:
-            return bytesio_to_image_tensor(BytesIO(base64.b64decode(item.b64_json)))
-        except Exception as e:
-            raise ValueError(f"OpenRouter returned an image that could not be decoded: {e}") from e
-    if item.url:
-        return await download_url_to_image_tensor(item.url, cls=cls)
-    raise ValueError("OpenRouter returned an image with neither inline data nor a URL.")
-
-
-async def _extract_images(cls: type[IO.ComfyNode], response: OpenRouterImageResponse) -> torch.Tensor:
-    _raise_on_error(response.error)
-    tensors = [await _image_data_to_tensor(cls, item) for item in response.data or [] if item.b64_json or item.url]
-    if not tensors:
-        raise ValueError("OpenRouter returned no image.")
-    return torch.cat(pad_images_to_common_channels(tensors))
-
-
 class OpenRouterLLMNode(IO.ComfyNode):
 
     @classmethod
@@ -372,84 +200,12 @@ class OpenRouterLLMNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.String.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model"]),
-                expr=_price_badge_jsonata(),
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        model: dict,
-        seed: int,
-        system_prompt: str = "",
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=True, min_length=1)
-        slug: str = model["model"]
-        spec = _MODELS_BY_SLUG.get(slug)
-        if spec is None:
-            raise ValueError(f"Unknown OpenRouter model: {slug}")
-
-        reasoning_effort: str | None = model.get("reasoning_effort")
-        search_context_size: str | None = model.get("search_context_size")
-
-        image_tensors: list[Input.Image] = [t for t in (model.get("images") or {}).values() if t is not None]
-        if image_tensors and sum(get_number_of_images(t) for t in image_tensors) > spec.max_images:
-            raise ValueError(f"Up to {spec.max_images} images are supported for {slug}.")
-        video_inputs: list[Input.Video] = [v for v in (model.get("videos") or {}).values() if v is not None]
-        if video_inputs and len(video_inputs) > spec.max_videos:
-            raise ValueError(f"Up to {spec.max_videos} videos are supported for {slug}.")
-        for image in image_tensors:
-            validate_image_dimensions(image, min_width=spec.min_image_side, min_height=spec.min_image_side)
-            height, width = get_image_dimensions(image)
-            if width * height < spec.min_image_pixels:
-                raise ValueError(f"Image must have at least {spec.min_image_pixels} pixels, got {width}x{height}")
-            if spec.max_image_aspect:
-                validate_image_aspect_ratio(
-                    image, min_ratio=(1, spec.max_image_aspect), max_ratio=(spec.max_image_aspect, 1), strict=False
-                )
-        for video in video_inputs:
-            if spec.min_video_duration:
-                validate_video_duration(video, min_duration=spec.min_video_duration)
-            if spec.max_video_bytes:
-                video_size = get_fs_object_size(video.get_stream_source())
-                if video_size > spec.max_video_bytes:
-                    raise ValueError(
-                        f"Video size ({video_size / 1024 / 1024:.1f}MB) exceeds the "
-                        f"{spec.max_video_bytes // (1024 * 1024)}MB limit for {slug}."
-                    )
-
-        media_blocks: list[OpenRouterContentBlock] = []
-        if image_tensors:
-            media_blocks.extend(await _build_image_blocks(cls, spec, image_tensors))
-        if video_inputs:
-            media_blocks.extend(await _build_video_blocks(cls, video_inputs))
-
-        request = _build_request(
-            slug,
-            system_prompt,
-            prompt,
-            media_blocks,
-            seed=seed,
-            reasoning_effort=reasoning_effort,
-            search_context_size=search_context_size,
-        )
-
-        response = await router_op(
-            cls,
-            "openrouter/chat-completions",
-            response_model=OpenRouterChatResponse,
-            data=request,
-        )
-        return IO.NodeOutput(_extract_text(response))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 @dataclass(frozen=True)
@@ -465,7 +221,6 @@ IMAGE_MODELS: list[_ImageModelSpec] = [
     _ImageModelSpec("microsoft/mai-image-2.6-flash", 0.00000175, 0.0000025, 0.000019),
 ]
 
-_IMAGE_MODELS_BY_SLUG: dict[str, _ImageModelSpec] = {m.slug: m for m in IMAGE_MODELS}
 _IMAGE_SIZES: dict[str, dict[str, tuple[int, int]]] = {
     "1K": {
         "1:1": (1024, 1024),
@@ -488,15 +243,8 @@ _IMAGE_SIZES: dict[str, dict[str, tuple[int, int]]] = {
 }
 _IMAGE_AUTO_ASPECT_RATIO = "auto"
 _IMAGE_ASPECT_RATIOS = [*_IMAGE_SIZES["1K"], _IMAGE_AUTO_ASPECT_RATIO]
-_IMAGE_AUTO_OUTPUT_SIZE = _IMAGE_SIZES["1.5K"]["1:1"]
 _IMAGE_PROMPT_MAX_CHARS = 20000
 _IMAGE_MAX_REFERENCES = 5
-_IMAGE_REFERENCE_MAX_PIXELS = 2048 * 2048
-_IMAGE_REFERENCE_TEXT_OVERHEAD_TOKENS = 256
-
-
-def _image_tokens(width: int, height: int) -> int:
-    return width * height // 1024
 
 
 def _image_model_option(spec: _ImageModelSpec) -> IO.DynamicCombo.Option:
@@ -550,52 +298,6 @@ def _image_model_option(spec: _ImageModelSpec) -> IO.DynamicCombo.Option:
     )
 
 
-def _image_price_badge_jsonata() -> str:
-    rates_pairs = []
-    for spec in IMAGE_MODELS:
-        per_million = [spec.price_text * 1e6, spec.price_image_in * 1e6, spec.price_image_out * 1e6]
-        rates_pairs.append(f'    "{spec.slug}": [{", ".join(f"{p:.8g}" for p in per_million)}]')
-    rates_block = ",\n".join(rates_pairs)
-    size_tables = []
-    for tier, table in _IMAGE_SIZES.items():
-        ratio_tokens = ", ".join(f'"{ratio}": {_image_tokens(w, h)}' for ratio, (w, h) in table.items())
-        size_tables.append(f'"{tier.lower()}": {{{ratio_tokens}}}')
-    default_out = _image_tokens(*_IMAGE_SIZES["1K"]["1:1"])
-    auto_out = _image_tokens(*_IMAGE_AUTO_OUTPUT_SIZE)
-    ref_max_tokens = _IMAGE_REFERENCE_MAX_PIXELS // 1024
-    return (
-        "(\n"
-        "  $rates := {\n"
-        f"{rates_block}\n"
-        "  };\n"
-        f"  $outTokens := {{{', '.join(size_tables)}}};\n"
-        "  $r := $lookup($rates, widgets.model);\n"
-        '  $ar := $lookup(widgets, "model.aspect_ratio");\n'
-        '  $res := $lookup(widgets, "model.resolution");\n'
-        '  $prompt := $lookup(widgets, "model.prompt");\n'
-        '  $links := $lookup(inputGroups, "model.images");\n'
-        '  $refs := $type($links) = "number" ? $links : 0;\n'
-        '  $promptTokens := $type($prompt) = "string"\n'
-        "    ? ($length($prompt) + 2 * $count($match($prompt, /[^\\x00-\\x7F]/))) / 4 : 0;\n"
-        '  $table := $type($res) = "string" ? $lookup($outTokens, $res) : null;\n'
-        '  $sized := ($type($table) = "object" and $type($ar) = "string") ? $lookup($table, $ar) : null;\n'
-        f'  $out := $ar = "{_IMAGE_AUTO_ASPECT_RATIO}" ? ($refs > 0 ? {default_out} : {auto_out})'
-        f' : ($type($sized) = "number" ? $sized : {default_out});\n'
-        "  $r ? ($refs > 0 ? {\n"
-        '    "type": "range_usd",\n'
-        '    "min_usd": ($promptTokens * $r[0] + $out * $r[2]) * 1.43 / 1000000,\n'
-        f'    "max_usd": (($promptTokens + $refs * {_IMAGE_REFERENCE_TEXT_OVERHEAD_TOKENS}) * $r[0]'
-        f" + $refs * {ref_max_tokens} * $r[1] + $out * $r[2]) * 1.43 / 1000000,\n"
-        '    "format": {"approximate": true}\n'
-        "  } : {\n"
-        '    "type": "usd",\n'
-        '    "usd": ($promptTokens * $r[0] + $out * $r[2]) * 1.43 / 1000000,\n'
-        '    "format": {"approximate": true}\n'
-        '  }) : {"type": "text", "text": "Token-based"}\n'
-        ")"
-    )
-
-
 class OpenRouterImageNode(IO.ComfyNode):
 
     @classmethod
@@ -617,73 +319,12 @@ class OpenRouterImageNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(
-                    widgets=["model", "model.aspect_ratio", "model.resolution", "model.prompt"],
-                    input_groups=["model.images"],
-                ),
-                expr=_image_price_badge_jsonata(),
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        slug: str = model["model"]
-        if slug not in _IMAGE_MODELS_BY_SLUG:
-            raise ValueError(f"Unknown OpenRouter model: {slug}")
-        prompt: str = model["prompt"]
-        validate_string(prompt, strip_whitespace=True, min_length=1)
-        prompt_length = len(prompt.encode("utf-16-le")) // 2
-        if prompt_length > _IMAGE_PROMPT_MAX_CHARS:
-            raise ValueError(
-                f"Prompt cannot be longer than {_IMAGE_PROMPT_MAX_CHARS} characters; was {prompt_length} characters "
-                "long (emoji and some symbols count as two)."
-            )
-        aspect_ratio: str = model["aspect_ratio"]
-        size: str | None = None
-        if aspect_ratio != _IMAGE_AUTO_ASPECT_RATIO:
-            width, height = _IMAGE_SIZES[model["resolution"]][aspect_ratio]
-            size = f"{width}x{height}"
-
-        reference_images = [
-            image for images in (model.get("images") or {}).values() if images is not None for image in images
-        ]
-        if len(reference_images) > _IMAGE_MAX_REFERENCES:
-            raise ValueError(
-                f"A maximum of {_IMAGE_MAX_REFERENCES} reference images is supported; got {len(reference_images)} "
-                "(a batched input counts once per image)."
-            )
-        input_references: list[OpenRouterImageContent] | None = None
-        if reference_images:
-            urls = await upload_images_to_comfyapi(
-                cls,
-                [image[..., :3] for image in reference_images],
-                max_images=_IMAGE_MAX_REFERENCES,
-                mime_type="image/png",
-                total_pixels=_IMAGE_REFERENCE_MAX_PIXELS,
-                wait_label="Uploading reference images",
-            )
-            input_references = [OpenRouterImageContent(image_url=OpenRouterImageUrl(url=url)) for url in urls]
-
-        response = await router_op(
-            cls,
-            "openrouter/images",
-            response_model=OpenRouterImageResponse,
-            data=OpenRouterImageRequest(
-                model=slug,
-                prompt=prompt,
-                aspect_ratio=aspect_ratio if size is None else None,
-                size=size,
-                input_references=input_references,
-            ),
-        )
-        return IO.NodeOutput(await _extract_images(cls, response))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class OpenRouterExtension(ComfyExtension):

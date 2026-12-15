@@ -1,35 +1,6 @@
-from io import BytesIO
-
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
-from comfy_api_nodes.apis.reve import (
-    ReveImageCreateRequest,
-    ReveImageEditRequest,
-    ReveImageRemixRequest,
-    RevePostprocessingOperation,
-)
-from comfy_api_nodes.util import (
-    ApiEndpoint,
-    bytesio_to_image_tensor,
-    sync_op_raw,
-    tensor_to_base64_string,
-    validate_string,
-)
-
-
-def _build_postprocessing(upscale: dict, remove_background: bool) -> list[RevePostprocessingOperation] | None:
-    ops = []
-    if upscale["upscale"] == "enabled":
-        ops.append(
-            RevePostprocessingOperation(
-                process="upscale",
-                upscale_factor=upscale["upscale_factor"],
-            )
-        )
-    if remove_background:
-        ops.append(RevePostprocessingOperation(process="remove_background"))
-    return ops or None
+from comfy_api.latest import IO, ComfyExtension
 
 
 def _postprocessing_inputs():
@@ -60,14 +31,6 @@ def _postprocessing_inputs():
             tooltip="Remove the background from the generated image. May add additional cost.",
         ),
     ]
-
-
-def _reve_response_header_validator(headers: dict) -> None:
-    error_code = headers.get("x-reve-error-code")
-    if error_code:
-        raise ValueError(f"Reve API error: {error_code}")
-    if headers.get("x-reve-content-violation", "").lower() == "true":
-        raise ValueError("The generated image was flagged for content policy violation.")
 
 
 def _model_inputs(versions: list[str], aspect_ratios: list[str]):
@@ -131,59 +94,13 @@ class ReveImageCreateNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
+            hidden=[IO.Hidden.unique_id],
             is_deprecated=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(
-                    widgets=["upscale", "upscale.upscale_factor"],
-                ),
-                expr="""
-                (
-                    $factor := $lookup(widgets, "upscale.upscale_factor");
-                    $fmt := {"approximate": true, "note": "(base)"};
-                    widgets.upscale = "enabled" ? (
-                        $factor = 4 ? {"type": "usd", "usd": 0.0762, "format": $fmt}
-                        : $factor = 3 ? {"type": "usd", "usd": 0.0591, "format": $fmt}
-                        : {"type": "usd", "usd": 0.0457, "format": $fmt}
-                    ) : {"type": "usd", "usd": 0.03432, "format": $fmt}
-                )
-                """,
-            ),
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        model: dict,
-        upscale: dict,
-        remove_background: bool,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, min_length=1, max_length=2560)
-        response = await sync_op_raw(
-            cls,
-            ApiEndpoint(
-                path="/proxy/reve/v1/image/create",
-                method="POST",
-                headers={"Accept": "image/webp"},
-            ),
-            as_binary=True,
-            response_header_validator=_reve_response_header_validator,
-            data=ReveImageCreateRequest(
-                prompt=prompt,
-                aspect_ratio=model["aspect_ratio"],
-                version=model["model"],
-                test_time_scaling=model["test_time_scaling"],
-                postprocessing=_build_postprocessing(upscale, remove_background),
-            ),
-        )
-        return IO.NodeOutput(bytesio_to_image_tensor(BytesIO(response)))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class ReveImageEditNode(IO.ComfyNode):
@@ -223,67 +140,13 @@ class ReveImageEditNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
+            hidden=[IO.Hidden.unique_id],
             is_deprecated=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(
-                    widgets=["model", "upscale", "upscale.upscale_factor"],
-                ),
-                expr="""
-                (
-                    $fmt := {"approximate": true, "note": "(base)"};
-                    $isFast := $contains(widgets.model, "fast");
-                    $enabled := widgets.upscale = "enabled";
-                    $factor := $lookup(widgets, "upscale.upscale_factor");
-                    $isFast
-                        ? {"type": "usd", "usd": 0.01001, "format": $fmt}
-                        : $enabled ? (
-                            $factor = 4 ? {"type": "usd", "usd": 0.0991, "format": $fmt}
-                            : $factor = 3 ? {"type": "usd", "usd": 0.0819, "format": $fmt}
-                            : {"type": "usd", "usd": 0.0686, "format": $fmt}
-                        ) : {"type": "usd", "usd": 0.0572, "format": $fmt}
-                )
-                """,
-            ),
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        edit_instruction: str,
-        model: dict,
-        upscale: dict,
-        remove_background: bool,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(edit_instruction, min_length=1, max_length=2560)
-        tts = model["test_time_scaling"]
-        ar = model["aspect_ratio"]
-        response = await sync_op_raw(
-            cls,
-            ApiEndpoint(
-                path="/proxy/reve/v1/image/edit",
-                method="POST",
-                headers={"Accept": "image/webp"},
-            ),
-            as_binary=True,
-            response_header_validator=_reve_response_header_validator,
-            data=ReveImageEditRequest(
-                edit_instruction=edit_instruction,
-                reference_image=tensor_to_base64_string(image),
-                aspect_ratio=ar if ar != "auto" else None,
-                version=model["model"],
-                test_time_scaling=tts if tts and tts > 1 else None,
-                postprocessing=_build_postprocessing(upscale, remove_background),
-            ),
-        )
-        return IO.NodeOutput(bytesio_to_image_tensor(BytesIO(response)))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class ReveImageRemixNode(IO.ComfyNode):
@@ -333,74 +196,13 @@ class ReveImageRemixNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
+            hidden=[IO.Hidden.unique_id],
             is_deprecated=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(
-                    widgets=["model", "upscale", "upscale.upscale_factor"],
-                ),
-                expr="""
-                (
-                    $fmt := {"approximate": true, "note": "(base)"};
-                    $isFast := $contains(widgets.model, "fast");
-                    $enabled := widgets.upscale = "enabled";
-                    $factor := $lookup(widgets, "upscale.upscale_factor");
-                    $isFast
-                        ? {"type": "usd", "usd": 0.01001, "format": $fmt}
-                        : $enabled ? (
-                            $factor = 4 ? {"type": "usd", "usd": 0.0991, "format": $fmt}
-                            : $factor = 3 ? {"type": "usd", "usd": 0.0819, "format": $fmt}
-                            : {"type": "usd", "usd": 0.0686, "format": $fmt}
-                        ) : {"type": "usd", "usd": 0.0572, "format": $fmt}
-                )
-                """,
-            ),
         )
 
     @classmethod
-    async def execute(
-        cls,
-        reference_images: IO.Autogrow.Type,
-        prompt: str,
-        model: dict,
-        upscale: dict,
-        remove_background: bool,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, min_length=1, max_length=2560)
-        if not reference_images:
-            raise ValueError("At least one reference image is required.")
-        ref_base64_list = []
-        for key in reference_images:
-            ref_base64_list.append(tensor_to_base64_string(reference_images[key]))
-        if len(ref_base64_list) > 6:
-            raise ValueError("Maximum 6 reference images are allowed.")
-        tts = model["test_time_scaling"]
-        ar = model["aspect_ratio"]
-        response = await sync_op_raw(
-            cls,
-            ApiEndpoint(
-                path="/proxy/reve/v1/image/remix",
-                method="POST",
-                headers={"Accept": "image/webp"},
-            ),
-            as_binary=True,
-            response_header_validator=_reve_response_header_validator,
-            data=ReveImageRemixRequest(
-                prompt=prompt,
-                reference_images=ref_base64_list,
-                aspect_ratio=ar if ar != "auto" else None,
-                version=model["model"],
-                test_time_scaling=tts if tts and tts > 1 else None,
-                postprocessing=_build_postprocessing(upscale, remove_background),
-            ),
-        )
-        return IO.NodeOutput(bytesio_to_image_tensor(BytesIO(response)))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class ReveExtension(ComfyExtension):

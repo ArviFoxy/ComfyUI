@@ -1,26 +1,13 @@
 import torch
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
+from comfy_api.latest import IO, ComfyExtension
 from comfy_api_nodes.apis.luma import (
     LUMA_KEYFRAME_MODE_FRACTION,
     LUMA_KEYFRAME_MODE_SECONDS,
-    Luma2Generation,
-    Luma2GenerationRequest,
-    Luma2ImageRef,
-    Luma2VideoEdit,
-    Luma2VideoOptions,
     LumaIO,
     LumaRay32KeyframeChain,
     LumaRay32KeyframeItem,
-)
-from comfy_api_nodes.util import (
-    download_url_to_image_tensor,
-    download_url_to_video_output,
-    router_op,
-    upload_image_to_comfyapi,
-    upload_video_to_comfyapi,
-    validate_string,
 )
 
 
@@ -50,22 +37,6 @@ def _luma2_uni1_common_inputs(max_image_refs: int) -> list:
             tooltip=f"Up to {max_image_refs} reference images for style/content guidance.",
         ),
     ]
-
-
-async def _luma2_upload_image_refs(
-    cls: type[IO.ComfyNode],
-    refs: dict | None,
-    max_count: int,
-) -> list[Luma2ImageRef] | None:
-    if not refs:
-        return None
-    out: list[Luma2ImageRef] = []
-    for key in refs:
-        url = await upload_image_to_comfyapi(cls, refs[key])
-        out.append(Luma2ImageRef(url=url))
-    if len(out) > max_count:
-        raise ValueError(f"Maximum {max_count} reference images are allowed.")
-    return out or None
 
 
 class LumaImageNode(IO.ComfyNode):
@@ -149,53 +120,12 @@ class LumaImageNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model"], input_groups=["model.image_ref"]),
-                expr="""
-                (
-                  $m := widgets.model;
-                  $refs := $lookup(inputGroups, "model.image_ref");
-                  $base := $m = "uni-1-max" ? 0.1 : 0.0404;
-                  {"type":"usd","usd": $round($base + 0.003 * $refs, 4)}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        model: dict,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, min_length=1, max_length=6000)
-        aspect_ratio = model["aspect_ratio"]
-        style = model["style"]
-        allowed_manga_ratios = {"2:3", "9:16", "1:2", "1:3"}
-        if style == "manga" and aspect_ratio != "auto" and aspect_ratio not in allowed_manga_ratios:
-            raise ValueError(
-                f"'manga' style requires a portrait aspect ratio "
-                f"({', '.join(sorted(allowed_manga_ratios))}) or 'auto'; got '{aspect_ratio}'."
-            )
-        request = Luma2GenerationRequest(
-            prompt=prompt,
-            model=model["model"],
-            type="image",
-            aspect_ratio=aspect_ratio if aspect_ratio != "auto" else None,
-            style=style if style != "auto" else None,
-            output_format="png",
-            web_search=model["web_search"],
-            image_ref=await _luma2_upload_image_refs(cls, model.get("image_ref"), max_count=9),
-        )
-        final = await router_op(cls, f"luma_2/{request.model}", response_model=Luma2Generation, data=request)
-        return IO.NodeOutput(await download_url_to_image_tensor(final.output[0].url))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class LumaImageEditNode(IO.ComfyNode):
@@ -243,98 +173,12 @@ class LumaImageEditNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model"], input_groups=["model.image_ref"]),
-                expr="""
-                (
-                  $m := widgets.model;
-                  $refs := $lookup(inputGroups, "model.image_ref");
-                  $base := $m = "uni-1-max" ? 0.103 : 0.0434;
-                  {"type":"usd","usd": $round($base + 0.003 * $refs, 4)}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        source: Input.Image,
-        prompt: str,
-        model: dict,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, min_length=1, max_length=6000)
-        request = Luma2GenerationRequest(
-            prompt=prompt,
-            model=model["model"],
-            type="image_edit",
-            source=Luma2ImageRef(url=await upload_image_to_comfyapi(cls, source)),
-            style=model["style"] if model["style"] != "auto" else None,
-            output_format="png",
-            web_search=model["web_search"],
-            image_ref=await _luma2_upload_image_refs(cls, model.get("image_ref"), max_count=8),
-        )
-        final = await router_op(cls, f"luma_2/{request.model}", response_model=Luma2Generation, data=request)
-        return IO.NodeOutput(await download_url_to_image_tensor(final.output[0].url))
-
-
-_BADGE_RAY32_VIDEO = IO.PriceBadge(
-    depends_on=IO.PriceBadgeDepends(widgets=["resolution", "duration"]),
-    expr="""
-    (
-      $p := {
-        "360p": {"5s": 0.06, "10s": 0.18},
-        "540p": {"5s": 0.15, "10s": 0.45},
-        "720p": {"5s": 0.3, "10s": 0.9},
-        "1080p": {"5s": 1.2, "10s": 3.6}
-      };
-      {"type": "usd", "usd": $lookup($lookup($p, widgets.resolution), widgets.duration)}
-    )
-    """,
-)
-
-_BADGE_RAY32_VIDEO_5S = IO.PriceBadge(
-    depends_on=IO.PriceBadgeDepends(widgets=["resolution"]),
-    expr="""
-    (
-      $p := {"360p": 0.06, "540p": 0.15, "720p": 0.3, "1080p": 1.2};
-      {"type": "usd", "usd": $lookup($p, widgets.resolution)}
-    )
-    """,
-)
-
-_BADGE_RAY32_EDIT = IO.PriceBadge(
-    depends_on=IO.PriceBadgeDepends(widgets=["resolution"]),
-    expr="""
-    (
-      $p := {
-        "360p": {"min": 0.54, "max": 1.08},
-        "540p": {"min": 0.72, "max": 1.44},
-        "720p": {"min": 1.08, "max": 2.16},
-        "1080p": {"min": 2.16, "max": 4.32}
-      };
-      $r := $lookup($p, widgets.resolution);
-      {"type": "range_usd", "min_usd": $r.min, "max_usd": $r.max, "format": {"note": "(by source length)"}}
-    )
-    """,
-)
-
-_BADGE_RAY32_REFRAME = IO.PriceBadge(
-    depends_on=IO.PriceBadgeDepends(widgets=["resolution"]),
-    expr="""
-    (
-      $p := {"360p": 0.03, "540p": 0.06, "720p": 0.12, "1080p": 0.36};
-      {"type": "usd", "usd": $lookup($p, widgets.resolution), "format": {"suffix": "/second"}}
-    )
-    """,
-)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 def _ray32_seed_input() -> IO.Input:
@@ -346,13 +190,6 @@ def _ray32_seed_input() -> IO.Input:
         control_after_generate=True,
         tooltip="Seed to determine if node should re-run; results are nondeterministic regardless of seed.",
     )
-
-
-async def _ray32_generate(cls: type[IO.ComfyNode], request: Luma2GenerationRequest) -> IO.NodeOutput:
-    """Run a ray-3.2 generation and return (video, generation_id)."""
-    final = await router_op(cls, "luma_2/ray-3.2", response_model=Luma2Generation, data=request)
-    video = await download_url_to_video_output(final.output[0].url)
-    return IO.NodeOutput(video, final.id or "")
 
 
 class LumaRay32TextToVideoNode(IO.ComfyNode):
@@ -376,30 +213,12 @@ class LumaRay32TextToVideoNode(IO.ComfyNode):
                 _ray32_seed_input(),
             ],
             outputs=[IO.Video.Output(), IO.String.Output(display_name="generation_id")],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_BADGE_RAY32_VIDEO,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls, prompt: str, aspect_ratio: str, resolution: str, duration: str, loop: bool, seed: int
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=True, min_length=1, max_length=6000)
-        if loop and duration == "10s":
-            raise ValueError("Looping is only available with 5s duration on Ray 3.2.")
-        request = Luma2GenerationRequest(
-            prompt=prompt,
-            model="ray-3.2",
-            type="video",
-            aspect_ratio=aspect_ratio,
-            video=Luma2VideoOptions(resolution=resolution, duration=duration, loop=loop or None),
-        )
-        return await _ray32_generate(cls, request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class LumaRay32ImageToVideoNode(IO.ComfyNode):
@@ -424,39 +243,12 @@ class LumaRay32ImageToVideoNode(IO.ComfyNode):
                 IO.Image.Input("end_frame", optional=True, tooltip="Last frame of the generated video."),
             ],
             outputs=[IO.Video.Output(), IO.String.Output(display_name="generation_id")],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_BADGE_RAY32_VIDEO_5S,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        resolution: str,
-        loop: bool,
-        seed: int,
-        start_frame: torch.Tensor | None = None,
-        end_frame: torch.Tensor | None = None,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=True, min_length=1, max_length=6000)
-        if start_frame is None and end_frame is None:
-            raise ValueError("Provide at least one of start_frame / end_frame.")
-        if loop and end_frame is not None:
-            raise ValueError("Looping is not available when an end_frame is set.")
-        video = Luma2VideoOptions(resolution=resolution, duration="5s", loop=loop or None)
-        if start_frame is not None:
-            url = await upload_image_to_comfyapi(cls, start_frame, mime_type="image/png")
-            video.start_frame = Luma2ImageRef(url=url)
-        if end_frame is not None:
-            url = await upload_image_to_comfyapi(cls, end_frame, mime_type="image/png")
-            video.end_frame = Luma2ImageRef(url=url)
-        request = Luma2GenerationRequest(prompt=prompt, model="ray-3.2", type="video", video=video)
-        return await _ray32_generate(cls, request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class LumaRay32KeyframeNode(IO.ComfyNode):
@@ -552,68 +344,12 @@ class LumaRay32KeyframesToVideoNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output(), IO.String.Output(display_name="generation_id")],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_BADGE_RAY32_VIDEO,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        resolution: str,
-        duration: str,
-        seed: int,
-        keyframes: LumaRay32KeyframeChain | None = None,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=True, min_length=1, max_length=6000)
-        items = keyframes.items if keyframes is not None else []
-        if len(items) < 2:
-            raise ValueError(
-                "Connect at least 2 Luma Ray 3.2 Keyframe nodes "
-                "(use Luma Ray 3.2 Image to Video for a single start/end frame)."
-            )
-        if len(items) > 64:
-            raise ValueError(f"Ray 3.2 supports at most 64 keyframes; got {len(items)}.")
-        maxframe = 120 if duration == "5s" else 240
-        duration_seconds = maxframe / 24  # 5.0 or 10.0
-        # Resolve each keyframe to an output-frame index, then order by position
-        # (so the user can chain keyframes in any order — the position is what places them)
-        placed: list[tuple[int, torch.Tensor]] = []
-        for item in items:
-            if item.mode == LUMA_KEYFRAME_MODE_SECONDS:
-                if item.value > duration_seconds:
-                    raise ValueError(
-                        f"Keyframe position {item.value:g}s is past the end of the {duration} video; "
-                        f"use 0-{duration_seconds:g}s (or switch the keyframe to fraction mode)."
-                    )
-                idx = round(item.value * 24)
-            else:
-                idx = round(item.value * maxframe)
-            placed.append((max(0, min(maxframe, idx)), item.image))
-        placed.sort(key=lambda p: p[0])
-        indexes = [idx for idx, _ in placed]
-        for a, b in zip(indexes, indexes[1:]):
-            if a == b:
-                raise ValueError(
-                    f"Two keyframes resolve to the same output frame ({a}) for a {duration} video "
-                    f"(valid range 0-{maxframe}); give each keyframe a distinct position."
-                )
-        refs: list[Luma2ImageRef] = []
-        for _, image in placed:
-            url = await upload_image_to_comfyapi(cls, image, mime_type="image/png")
-            refs.append(Luma2ImageRef(url=url))
-        request = Luma2GenerationRequest(
-            prompt=prompt,
-            model="ray-3.2",
-            type="video",
-            video=Luma2VideoOptions(resolution=resolution, duration=duration, keyframes=refs, keyframe_indexes=indexes),
-        )
-        return await _ray32_generate(cls, request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class LumaRay32VideoEditNode(IO.ComfyNode):
@@ -654,34 +390,12 @@ class LumaRay32VideoEditNode(IO.ComfyNode):
                 IO.Video.Output(),
                 IO.String.Output(display_name="generation_id"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_BADGE_RAY32_EDIT,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls, video: Input.Video, prompt: str, resolution: str, strength: str, seed: int
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=True, min_length=1, max_length=6000)
-        try:
-            duration = "5s" if video.get_duration() <= 5.0 else "10s"
-        except Exception:
-            duration = "10s"
-        source_url = await upload_video_to_comfyapi(cls, video, max_duration=18)
-        edit = Luma2VideoEdit(auto_controls=True) if strength == "auto" else Luma2VideoEdit(strength=strength)
-        request = Luma2GenerationRequest(
-            prompt=prompt,
-            model="ray-3.2",
-            type="video_edit",
-            source=Luma2ImageRef(url=source_url, media_type="video/mp4"),
-            video=Luma2VideoOptions(resolution=resolution, duration=duration, edit=edit),
-        )
-        return await _ray32_generate(cls, request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class LumaRay32VideoReframeNode(IO.ComfyNode):
@@ -709,32 +423,12 @@ class LumaRay32VideoReframeNode(IO.ComfyNode):
                 IO.Video.Output(),
                 IO.String.Output(display_name="generation_id"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_BADGE_RAY32_REFRAME,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls, video: Input.Video, prompt: str, aspect_ratio: str, resolution: str, seed: int
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=False, min_length=1, max_length=6000)
-        if resolution == "1080p" and aspect_ratio in {"9:16", "3:4"}:
-            raise ValueError("1080p is not available for vertical aspect ratios (9:16, 3:4) when reframing.")
-        source_url = await upload_video_to_comfyapi(cls, video, max_duration=10)
-        request = Luma2GenerationRequest(
-            prompt=prompt,
-            model="ray-3.2",
-            type="video_reframe",
-            aspect_ratio=aspect_ratio,
-            source=Luma2ImageRef(url=source_url, media_type="video/mp4"),
-            video=Luma2VideoOptions(resolution=resolution),
-        )
-        return await _ray32_generate(cls, request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class LumaRay32ExtendVideoNode(IO.ComfyNode):
@@ -779,35 +473,12 @@ class LumaRay32ExtendVideoNode(IO.ComfyNode):
                 IO.Video.Output(),
                 IO.String.Output(display_name="generation_id"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_BADGE_RAY32_VIDEO_5S,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls, source_generation_id: str, direction: dict, prompt: str, resolution: str, seed: int
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=False, min_length=1, max_length=6000)
-        gen_id = (source_generation_id or "").strip()
-        if not gen_id:
-            raise ValueError(
-                "source_generation_id is required (connect the generation_id output of a prior Luma Ray 3.2 node)."
-            )
-        video = Luma2VideoOptions(resolution=resolution, duration="5s")
-        ref = Luma2ImageRef(generation_id=gen_id)
-        if direction["direction"] == "Forward (continue after)":
-            video.start_frame = ref
-            if direction.get("loop"):
-                video.loop = True
-        else:
-            video.end_frame = ref
-        request = Luma2GenerationRequest(prompt=prompt, model="ray-3.2", type="video", video=video)
-        return await _ray32_generate(cls, request)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class LumaExtension(ComfyExtension):

@@ -133,7 +133,7 @@ _CORE_FEATURE_FLAGS: dict[str, Any] = {
     "server_boot_id": uuid.uuid4().hex,
 }
 
-# Owned by app.deploy_to_cloud, which sets it via set_server_feature.
+# Do not let CLI flags advertise removed cloud routes.
 _SERVER_SET_FEATURE_FLAGS = ("deploy_to_cloud",)
 
 def _server_feature_flags() -> dict[str, Any]:

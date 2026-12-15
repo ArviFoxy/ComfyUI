@@ -1,82 +1,25 @@
 """Krea image-generation nodes."""
 
-import re
 
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
-from comfy_api_nodes.apis.krea import (
-    Krea3GenerateImageRequest,
-    KreaAssetResponse,
-    KreaGenerateImageRequest,
-    KreaImageStyleReference,
-    KreaJob,
-    KreaMoodboard,
-)
-from comfy_api_nodes.util import (
-    ApiEndpoint,
-    download_url_to_image_tensor,
-    router_op,
-    sync_op,
-    tensor_to_bytesio,
-    validate_string,
-)
+from comfy_api.latest import IO, ComfyExtension
 
 
 class KreaIO:
     STYLE_REF = "KREA_STYLE_REF"
 
 
-async def _upload_image_to_krea_assets(cls: type[IO.ComfyNode], image: Input.Image, total_pixels: int) -> str:
-    """Upload an image to Krea's /assets endpoint and return the Krea-hosted image URL."""
-    img_io = tensor_to_bytesio(image, total_pixels=total_pixels, mime_type="image/png")
-    response = await sync_op(
-        cls,
-        endpoint=ApiEndpoint(path="/proxy/krea/assets", method="POST"),
-        response_model=KreaAssetResponse,
-        files=[("file", (img_io.name, img_io, "image/png"))],
-        content_type="multipart/form-data",
-        wait_label="Uploading reference",
-    )
-    return response.image_url
-
-
 _MODEL_MEDIUM = "Krea 2 Medium"
 _MODEL_MEDIUM_TURBO = "Krea 2 Medium Turbo"
 _MODEL_LARGE = "Krea 2 Large"
-_MODEL_IDS: dict[str, str] = {
-    _MODEL_MEDIUM: "krea/krea-2-medium",
-    _MODEL_MEDIUM_TURBO: "krea/krea-2-medium-turbo",
-    _MODEL_LARGE: "krea/krea-2-large",
-}
 
 _ASPECT_RATIOS = ["1:1", "4:3", "3:2", "16:9", "2.35:1", "4:5", "2:3", "9:16"]
 _RESOLUTIONS = ["1K"]
 _CREATIVITY_LEVELS = ["raw", "low", "medium", "high"]
 
-_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 _KREA3_ASPECT_RATIOS = ["auto", "1:1", "4:5", "3:4", "2:3", "9:16", "5:4", "4:3", "3:2", "16:9", "21:9"]
-_IMAGE_REF_RE = re.compile(r"@image(?P<idx>\d*)(?!\w)", re.IGNORECASE | re.ASCII)
-
-
-def _resolve_image_refs(prompt: str, total_images: int) -> str:
-    parts = []
-    pos = 0
-    prev_end = -1
-    for match in _IMAGE_REF_RE.finditer(prompt):
-        start = match.start()
-        if start > 0 and start != prev_end and prompt[start - 1].isascii() and (prompt[start - 1].isalnum() or prompt[start - 1] == "_"):
-            continue
-        idx = int(match.group("idx") or 1)
-        if not 1 <= idx <= total_images:
-            raise ValueError(f"The prompt references @Image{idx}, but only {total_images} images are connected.")
-        parts.append(prompt[pos:start])
-        parts.append(f"image {idx}")
-        pos = match.end()
-        prev_end = match.end()
-    parts.append(prompt[pos:])
-    return "".join(parts)
 
 
 def _krea_model_inputs() -> list:
@@ -162,82 +105,12 @@ class Krea2ImageNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(
-                    widgets=["model", "model.moodboard_id"],
-                    inputs=["model.style_reference"],
-                ),
-                expr="""
-                (
-                  $rates := {
-                    "krea 2 medium turbo": {"text": 0.015, "style": 0.0175, "moodboard": 0.02},
-                    "krea 2 medium": {"text": 0.03, "style": 0.035, "moodboard": 0.04},
-                    "krea 2 large": {"text": 0.06, "style": 0.065, "moodboard": 0.07}
-                  };
-                  $r := $lookup($rates, widgets.model);
-                  $hasMoodboard := $length($lookup(widgets, "model.moodboard_id")) > 0;
-                  $hasStyle := $lookup(inputs, "model.style_reference").connected;
-                  $usd := $hasMoodboard ? $r.moodboard : ($hasStyle ? $r.style : $r.text);
-                  {"type":"usd","usd": $usd}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        model: dict,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=False, min_length=1)
-
-        model_choice = model["model"]
-        model_id = _MODEL_IDS.get(model_choice)
-        if model_id is None:
-            raise ValueError(f"Unknown Krea 2 model: {model_choice!r}")
-
-        moodboards: list[KreaMoodboard] | None = None
-        mb_id = (model.get("moodboard_id") or "").strip()
-        if mb_id:
-            if not _UUID_RE.match(mb_id):
-                raise ValueError(f"moodboard_id must be a UUID (received {mb_id!r}); copy it from the Krea website.")
-            mb_strength = model.get("moodboard_strength")
-            moodboards = [KreaMoodboard(id=mb_id, strength=0.35 if mb_strength is None else float(mb_strength))]
-
-        style_reference = model.get("style_reference")
-        image_style_references: list[KreaImageStyleReference] | None = None
-        if style_reference:
-            if len(style_reference) > 10:
-                raise ValueError(f"Krea 2 accepts at most 10 image_style_references; received {len(style_reference)}.")
-            image_style_references = [
-                KreaImageStyleReference(url=ref["url"], strength=float(ref["strength"])) for ref in style_reference
-            ]
-        job = await router_op(
-            cls,
-            model_id,
-            response_model=KreaJob,
-            data=KreaGenerateImageRequest(
-                prompt=prompt,
-                aspect_ratio=model["aspect_ratio"],
-                resolution=model["resolution"],
-                seed=seed,
-                creativity=model["creativity"],
-                moodboards=moodboards,
-                image_style_references=image_style_references,
-            ),
-        )
-        if not job.result or not job.result.urls:
-            raise RuntimeError(f"Krea 2 job {job.job_id} completed without any image URLs.")
-        image = await download_url_to_image_tensor(job.result.urls[0])
-        return IO.NodeOutput(image)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Krea2StyleReferenceNode(IO.ComfyNode):
@@ -272,26 +145,12 @@ class Krea2StyleReferenceNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Custom(KreaIO.STYLE_REF).Output(display_name="style_reference")],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        strength: float,
-        style_reference: list[dict] | None = None,
-    ) -> IO.NodeOutput:
-        chain: list[dict] = list(style_reference) if style_reference else []
-        if len(chain) >= 10:
-            raise ValueError("Krea 2 accepts at most 10 image_style_references in one generation.")
-        url = await _upload_image_to_krea_assets(cls, image, 2048 * 2048)
-        chain.append({"url": url, "strength": float(strength)})
-        return IO.NodeOutput(chain)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class Krea3ImageNode(IO.ComfyNode):
@@ -369,62 +228,12 @@ class Krea3ImageNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Image.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(
-                    widgets=["model.resolution", "model.thinking_mode"],
-                    input_groups=["model.images"],
-                ),
-                expr="""
-                (
-                  $mode := $lookup(widgets, "model.thinking_mode");
-                  $is1k := $lookup(widgets, "model.resolution") = "1k" and $mode != "ultra";
-                  $refs := $lookup(inputGroups, "model.images");
-                  $base := $mode = "ultra" ? 0.3718
-                    : $is1k ? ($mode = "high" ? 0.0715 : 0.0429) : ($mode = "high" ? 0.1144 : 0.0858);
-                  $min := $base + 0.0286 * $refs;
-                  ($is1k or $refs = 0)
-                    ? {"type":"usd","usd": $min}
-                    : {"type":"range_usd","min_usd": $min,"max_usd": $base + 0.1001 * $refs}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        validate_string(model["prompt"], min_length=1)
-        ultra = model["thinking_mode"] == "ultra"
-        if ultra and not model["images"]:
-            raise ValueError("thinking_mode ultra needs at least one image.")
-        if ultra and model["precise_edit"]:
-            raise ValueError("precise_edit is not supported with thinking_mode ultra.")
-        prompt = _resolve_image_refs(model["prompt"], len(model["images"]))
-        resolution = "2K" if ultra else model["resolution"]
-        reference_pixels = 1024 * 1024 if resolution == "1K" else 2048 * 2048
-        image_urls = [
-            await _upload_image_to_krea_assets(cls, image, reference_pixels) for image in model["images"].values()
-        ]
-        job = await router_op(
-            cls,
-            "krea/krea-3",
-            response_model=KreaJob,
-            data=Krea3GenerateImageRequest(
-                prompt=prompt,
-                thinking_mode=model["thinking_mode"],
-                resolution=resolution.lower(),
-                aspect_ratio=None if model["aspect_ratio"] == "auto" else model["aspect_ratio"],
-                seed=model["seed"],
-                image_urls=image_urls or None,
-                regional_edit=None if ultra or not image_urls else model["precise_edit"],
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_image_tensor(job.result.urls[0]))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class KreaExtension(ComfyExtension):

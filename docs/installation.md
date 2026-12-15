@@ -4,13 +4,13 @@ This is the long form install reference: every GPU vendor, every accelerator, an
 post-install options that are easy to miss.
 
 > **Note:** most people do not need this page. The
-> [desktop app](https://www.comfy.org/download) is the easiest and best way to use
-> ComfyUI, and [comfy-cli](https://www.comfy.org/cli)
+> [desktop app](https://www.disabled.invalid/download) is the easiest and best way to use
+> ComfyUI, and [comfy-cli](https://www.disabled.invalid/cli)
 > (`pip install comfy-cli && comfy install`) covers most of the rest.
 
 Visit the [README](../README.md#installing) for a condensed version of the install options.
 
-Or visit the [Manual Installation](https://docs.comfy.org/installation/manual_install)
+Or visit the [Manual Installation](https://docs.disabled.invalid/installation/manual_install)
 guide on Comfy Docs for additional installation instructions with navigation and
 translations.
 
@@ -159,7 +159,7 @@ improvements:
 pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/xpu
 ```
 
-See also [Intel GPU issues](https://docs.comfy.org/troubleshooting/overview#intel-gpu-issues)
+See also [Intel GPU issues](https://docs.disabled.invalid/troubleshooting/overview#intel-gpu-issues)
 in the troubleshooting docs.
 
 ### Apple Mac silicon
@@ -226,7 +226,7 @@ After this you should have everything installed and can proceed to running Comfy
 ## Windows Portable
 
 > **Note:** the portable build is not recommended for regular users, who should use the
-> [desktop app](https://www.comfy.org/download) instead.
+> [desktop app](https://www.disabled.invalid/download) instead.
 
 There is a portable standalone build for Windows, with a version for each GPU vendor. Any
 of them will also run on your CPU alone.
@@ -266,7 +266,7 @@ drivers if it doesn't start.
 [ComfyUI-Manager](https://github.com/Comfy-Org/ComfyUI-Manager/tree/manager-v4) is an
 extension that allows you to easily install, update, and manage custom nodes for ComfyUI.
 
-> **Note:** the [desktop app](https://www.comfy.org/download) comes with ComfyUI-Manager
+> **Note:** the [desktop app](https://www.disabled.invalid/download) comes with ComfyUI-Manager
 > already set up. The steps below are only needed for manual and portable installs.
 
 1. Install the manager dependencies:
@@ -289,7 +289,7 @@ extension that allows you to easily install, update, and manage custom nodes for
 | `--enable-manager-legacy-ui` | Use the legacy manager UI instead of the new UI (implies `--enable-manager`) |
 | `--disable-manager-ui` | Disable the manager UI and endpoints while keeping background features like security checks and scheduled installation completion (requires `--enable-manager`) |
 
-See the [manager docs](https://docs.comfy.org/manager/overview) for full configuration.
+See the [manager docs](https://docs.disabled.invalid/manager/overview) for full configuration.
 
 ## Running
 
@@ -298,7 +298,7 @@ python main.py
 ```
 
 The full list of launch options is documented at
-[docs.comfy.org/development/comfyui-server/startup-flags](https://docs.comfy.org/development/comfyui-server/startup-flags).
+[docs.disabled.invalid/development/comfyui-server/startup-flags](https://docs.disabled.invalid/development/comfyui-server/startup-flags).
 
 ### For AMD cards not officially supported by ROCm
 

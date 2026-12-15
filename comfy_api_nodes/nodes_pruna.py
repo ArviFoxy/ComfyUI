@@ -1,30 +1,6 @@
-import uuid
-from io import BytesIO
-
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input, Types
-from comfy_api_nodes.apis.pruna import (
-    PrunaAvatarInput,
-    PrunaPredictionRequest,
-    PrunaPredictionStatusResponse,
-    PrunaReferenceVideoInput,
-    PrunaUpscaleInput,
-    PrunaUpscaleRequest,
-    PrunaVideoInput,
-)
-from comfy_api_nodes.util import (
-    download_url_to_video_output,
-    downscale_video_to_max_pixels,
-    router_op,
-    upload_audio_to_comfyapi,
-    upload_file_to_comfyapi,
-    upload_image_to_comfyapi,
-    upload_video_to_comfyapi,
-    validate_audio_duration,
-    validate_images_aspect_ratio_closeness,
-    validate_string,
-)
+from comfy_api.latest import IO, ComfyExtension
 
 VIDEO_MODELS = ["p-video-2"]
 REFERENCE_VIDEO_MODELS = ["p-video-2-pro-reference"]
@@ -33,17 +9,10 @@ RESOLUTIONS = ["720p", "1080p"]
 FPS_OPTIONS = ["24", "48"]
 DURATIONS = ["auto"] + [str(i) for i in range(1, 21)]
 MAX_PROMPT_LENGTH = 5000
-MIN_AUDIO_DURATION = 1.0
 UPSCALE_FRAME_LIMITS = {"720p": 2400, "1080p": 1200, "2K": 600, "4K": 300}
 UPSCALE_FPS_OPTIONS = ["source", "16", "24", "25", "30", "48", "50", "60"]
-UPSCALE_MAX_VIDEO_BYTES = 512 * 1024 * 1024
-UPSCALE_MAX_PIXELS_BELOW_2K = 10_000_000
 MAX_REFERENCE_IMAGES = 9
-MAX_REFERENCES = 12
-MAX_REFERENCE_SECONDS = 15.0
-MAX_REFERENCE_VIDEO_PIXELS = 1920 * 1080
 PRO_RESOLUTIONS = ["480p", "768p", "1080p", "2k", "4k"]
-MAX_AVATAR_SECONDS = {"2k": 150.0, "4k": 60.0}
 AVATAR_VOICES = [
     "Achernar (Female)",
     "Achird (Male)",
@@ -280,102 +249,6 @@ def _reference_to_video_option(model_id: str) -> IO.DynamicCombo.Option:
     )
 
 
-def _price_badge() -> IO.PriceBadge:
-    return IO.PriceBadge(
-        depends_on=IO.PriceBadgeDepends(
-            widgets=["model", "model.duration", "model.resolution", "model.draft"],
-            inputs=["model.audio"],
-        ),
-        expr="""
-        (
-          $draft := $lookup(widgets, "model.draft");
-          $rate := $lookup(widgets, "model.resolution") = "1080p"
-            ? ($draft ? 0.0429 : 0.0715)
-            : ($draft ? 0.02145 : 0.03575);
-          $duration := $lookup(widgets, "model.duration");
-          $audio := $lookup(inputs, "model.audio");
-          ($audio and $audio.connected) or $type($duration) != "string" or $duration = "auto"
-            ? {"type":"usd","usd": $rate, "format": {"suffix": "/second"}}
-            : {"type":"usd","usd": $rate * $number($duration)}
-        )
-        """,
-    )
-
-
-def _reference_price_badge() -> IO.PriceBadge:
-    return IO.PriceBadge(
-        depends_on=IO.PriceBadgeDepends(
-            widgets=["model.duration", "model.resolution", "model.mode"],
-            inputs=["model.first_frame", "model.last_frame"],
-            input_groups=["model.images", "model.videos", "model.audios"],
-        ),
-        expr="""
-        (
-          $speed := $lookup(widgets, "model.mode") = "speed";
-          $resolution := $lookup(widgets, "model.resolution");
-          $seconds := $number($lookup(widgets, "model.duration"));
-          $rates := $speed
-            ? {"480p": 0.0286, "768p": 0.05005, "1080p": 0.07865, "2k": 0.10725, "4k": 0.16445}
-            : {"480p": 0.02145, "768p": 0.03575, "1080p": 0.06435, "2k": 0.09295, "4k": 0.15015};
-          $first := $lookup(inputs, "model.first_frame");
-          $last := $lookup(inputs, "model.last_frame");
-          $images := $lookup(inputGroups, "model.images")
-            + ($first and $first.connected ? 1 : 0) + ($last and $last.connected ? 1 : 0);
-          $videos := $lookup(inputGroups, "model.videos");
-          $audios := $lookup(inputGroups, "model.audios");
-          $videoRate := $resolution = "480p" ? ($speed ? 0.0572 : 0.0429) : 0.0858;
-          $base := $seconds * $lookup($rates, $resolution) + $images * ($speed ? 0.0143 : 0.00715);
-          $videoMax := $videos * ($seconds + 0.5) > 15 ? 15 : $videos * ($seconds + 0.5);
-          $audioMax := $audios * ($seconds + 0.5) > 15 ? 15 : $audios * ($seconds + 0.5);
-          $videos + $audios > 0
-            ? {"type":"range_usd","min_usd": $base + $videos * 2 * $videoRate,
-               "max_usd": $base + $videoMax * $videoRate + $audioMax * ($speed ? 0.003575 : 0.002145),
-               "format": {"approximate": true}}
-            : {"type":"usd","usd": $base}
-        )
-        """,
-    )
-
-
-def _validate_generation_inputs(model: dict) -> None:
-    validate_string(model["prompt"], strip_whitespace=True, min_length=1, max_length=MAX_PROMPT_LENGTH)
-    if model["resolution"] == "1080p" and model["draft"] and model["fps"] == "48":
-        raise ValueError("48 fps is not available with draft at 1080p; turn off draft or use 24 fps.")
-    if model.get("audio") is not None:
-        validate_audio_duration(model["audio"], MIN_AUDIO_DURATION)
-
-
-async def _upload_audio(cls: type[IO.ComfyNode], audio: Input.Audio | None) -> str | None:
-    if audio is None:
-        return None
-    return await upload_audio_to_comfyapi(
-        cls, audio, container_format="mp3", codec_name="libmp3lame", mime_type="audio/mpeg"
-    )
-
-
-def _video_input(model: dict, **media: str | None) -> PrunaVideoInput:
-    return PrunaVideoInput(
-        prompt=model["prompt"],
-        duration=None if model["duration"] == "auto" else int(model["duration"]),
-        resolution=model["resolution"],
-        fps=int(model["fps"]),
-        draft=model["draft"],
-        save_audio=model["generate_audio"],
-        prompt_upsampling=model["enhance_prompt"],
-        seed=model["seed"],
-        **media,
-    )
-
-
-async def _generate_video(
-    cls: type[IO.ComfyNode], model_id: str, request: PrunaPredictionRequest | PrunaUpscaleRequest
-) -> IO.NodeOutput:
-    result = await router_op(cls, f"pruna/{model_id}", response_model=PrunaPredictionStatusResponse, data=request)
-    if not result.generation_url:
-        raise Exception("The prediction succeeded but returned no video.")
-    return IO.NodeOutput(await download_url_to_video_output(result.generation_url))
-
-
 class PrunaTextToVideoNode(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -395,24 +268,12 @@ class PrunaTextToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict):
-        _validate_generation_inputs(model)
-        audio_url = await _upload_audio(cls, model.get("audio"))
-        return await _generate_video(
-            cls,
-            model["model"],
-            PrunaPredictionRequest(input=_video_input(model, aspect_ratio=model["aspect_ratio"], audio=audio_url)),
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class PrunaImageToVideoNode(IO.ComfyNode):
@@ -434,36 +295,12 @@ class PrunaImageToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict):
-        _validate_generation_inputs(model)
-        if model.get("last_frame") is not None:
-            validate_images_aspect_ratio_closeness(model["first_frame"], model["last_frame"], min_rel=0.8, max_rel=1.25)
-        first_frame_url = await upload_image_to_comfyapi(
-            cls, model["first_frame"], mime_type="image/png", wait_label="Uploading first frame"
-        )
-        last_frame_url = None
-        if model.get("last_frame") is not None:
-            last_frame_url = await upload_image_to_comfyapi(
-                cls, model["last_frame"], mime_type="image/png", wait_label="Uploading last frame"
-            )
-        audio_url = await _upload_audio(cls, model.get("audio"))
-        return await _generate_video(
-            cls,
-            model["model"],
-            PrunaPredictionRequest(
-                input=_video_input(model, image=first_frame_url, last_frame_image=last_frame_url, audio=audio_url)
-            ),
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class PrunaPVideoUpscaleNode(IO.ComfyNode):
@@ -504,61 +341,12 @@ class PrunaPVideoUpscaleNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["target", "fps", "turbo"]),
-                expr="""
-                (
-                  $turbo := widgets.turbo = true and $now() >= "2026-11-30T17:00:00.000Z";
-                  $rates := $turbo
-                    ? {"720p": 0.005005, "1080p": 0.01001, "2k": 0.02002, "4k": 0.04004}
-                    : {"720p": 0.0143, "1080p": 0.0286, "2k": 0.0572, "4k": 0.1144};
-                  $rate := $lookup($rates, $string(widgets.target));
-                  $turbo
-                    ? {"type":"usd","usd": $rate,"format": {"suffix": "/s"}}
-                    : widgets.fps = "source"
-                      ? {"type":"range_usd","min_usd": $rate,"max_usd": $rate * 2,"format": {"suffix": "/s"}}
-                      : {"type":"usd","usd": $number(widgets.fps) > 30 ? $rate * 2 : $rate,"format": {"suffix": "/s"}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, video: Input.Video, target: str, fps: str, turbo: bool):
-        width, height = video.get_dimensions()
-        if target in ("720p", "1080p") and width * height > UPSCALE_MAX_PIXELS_BELOW_2K:
-            raise ValueError(f"Videos above 10 megapixels (got {width}x{height}) need target 2K or 4K.")
-        output_fps = min(float(video.get_frame_rate()), 60) if fps == "source" else int(fps)
-        frames = round(video.get_duration() * min(output_fps, 30))
-        if frames > UPSCALE_FRAME_LIMITS[target]:
-            raise ValueError(
-                f"Video is too long for {target}: it needs {frames} frames (counted at up to 30 fps), "
-                f"the limit is {UPSCALE_FRAME_LIMITS[target]}. Use a shorter clip, a lower target or a lower fps."
-            )
-        video_bytes = BytesIO()
-        video.save_to(video_bytes, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264)
-        video_size = video_bytes.getbuffer().nbytes
-        if video_size > UPSCALE_MAX_VIDEO_BYTES:
-            raise ValueError(f"Video size ({video_size / 1024 / 1024:.1f} MiB) exceeds the 512 MiB limit.")
-        video_url = await upload_file_to_comfyapi(cls, video_bytes, f"{uuid.uuid4()}.mp4", "video/mp4", "Uploading video")
-        return await _generate_video(
-            cls,
-            "p-video-upscale",
-            PrunaUpscaleRequest(
-                input=PrunaUpscaleInput(
-                    video=video_url,
-                    target=target.lower(),
-                    fps=None if fps == "source" else int(fps),
-                    turbo=turbo,
-                )
-            ),
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class PrunaReferenceToVideoNode(IO.ComfyNode):
@@ -580,89 +368,12 @@ class PrunaReferenceToVideoNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=_reference_price_badge(),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict):
-        validate_string(model["prompt"], strip_whitespace=True, min_length=1, max_length=MAX_PROMPT_LENGTH)
-        images = list(model["images"].values())
-        videos = list(model["videos"].values())
-        audios = list(model["audios"].values())
-        first_frame, last_frame = model.get("first_frame"), model.get("last_frame")
-        frames = [frame for frame in (first_frame, last_frame) if frame is not None]
-        if not images and not videos and not frames:
-            raise ValueError("Connect at least one reference image or video, or a first or last frame.")
-        if len(images) + len(frames) > MAX_REFERENCE_IMAGES:
-            raise ValueError(f"At most {MAX_REFERENCE_IMAGES} images are allowed, counting the first and last frames.")
-        if len(images) + len(frames) + len(videos) + len(audios) > MAX_REFERENCES:
-            raise ValueError(
-                f"At most {MAX_REFERENCES} references are allowed in total, counting images, the first and last frames, "
-                "videos and audio."
-            )
-        if model["keep_audio"] and len(audios) != 1:
-            raise ValueError("keep_audio needs exactly one connected audio.")
-        video_durations = [video.get_duration() for video in videos]
-        for i, (video, duration) in enumerate(zip(videos, video_durations), 1):
-            if not 2.0 <= duration <= MAX_REFERENCE_SECONDS:
-                raise ValueError(f"Video {i} must be 2 to 15 seconds long, got {duration:.2f} seconds.")
-            if video.get_frame_rate() > 60:
-                raise ValueError(f"Video {i} must be at most 60 fps, got {float(video.get_frame_rate()):.2f} fps.")
-        if sum(video_durations) > MAX_REFERENCE_SECONDS:
-            raise ValueError("Reference videos must be 15 seconds or shorter in total.")
-        if sum(audio["waveform"].shape[-1] / audio["sample_rate"] for audio in audios) > MAX_REFERENCE_SECONDS:
-            raise ValueError("Reference audio must be 15 seconds or shorter in total.")
-
-        image_urls = [
-            await upload_image_to_comfyapi(cls, image, mime_type="image/png", wait_label=f"Uploading image {i}")
-            for i, image in enumerate(images, 1)
-        ]
-        video_urls = [
-            await upload_video_to_comfyapi(
-                cls,
-                downscale_video_to_max_pixels(video, MAX_REFERENCE_VIDEO_PIXELS),
-                wait_label=f"Uploading video {i}",
-            )
-            for i, video in enumerate(videos, 1)
-        ]
-        audio_urls = [await _upload_audio(cls, audio) for audio in audios]
-        first_frame_url = None
-        if first_frame is not None:
-            first_frame_url = await upload_image_to_comfyapi(
-                cls, first_frame, mime_type="image/png", wait_label="Uploading first frame"
-            )
-        last_frame_url = None
-        if last_frame is not None:
-            last_frame_url = await upload_image_to_comfyapi(
-                cls, last_frame, mime_type="image/png", wait_label="Uploading last frame"
-            )
-        return await _generate_video(
-            cls,
-            model["model"],
-            PrunaPredictionRequest(
-                input=PrunaReferenceVideoInput(
-                    prompt=model["prompt"],
-                    image=image_urls or None,
-                    video=video_urls or None,
-                    audio=audio_urls or None,
-                    keep_audio=model["keep_audio"],
-                    first_frame_image=first_frame_url,
-                    last_frame_image=last_frame_url,
-                    duration=int(model["duration"]),
-                    resolution=model["resolution"],
-                    mode=model["mode"],
-                    aspect_ratio=model["aspect_ratio"],
-                    prompt_upsampler=model["enhance_prompt"],
-                    seed=model["seed"],
-                )
-            ),
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class PrunaAvatarNode(IO.ComfyNode):
@@ -751,69 +462,12 @@ class PrunaAvatarNode(IO.ComfyNode):
             outputs=[
                 IO.Video.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["resolution"]),
-                expr="""
-                (
-                  $rates := {"480p": 0.0286, "768p": 0.0572, "1080p": 0.0858, "2k": 0.1144, "4k": 0.1716};
-                  {"type":"usd","usd": $lookup($rates, widgets.resolution),"format": {"suffix": "/second"}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        speech: dict,
-        prompt: str,
-        resolution: str,
-        enhance_prompt: bool,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, max_length=MAX_PROMPT_LENGTH)
-        if speech["speech"] == "audio":
-            validate_audio_duration(speech["audio"], MIN_AUDIO_DURATION)
-            seconds = speech["audio"]["waveform"].shape[-1] / speech["audio"]["sample_rate"]
-            max_seconds = MAX_AVATAR_SECONDS.get(resolution)
-            if max_seconds is not None and seconds > max_seconds:
-                raise ValueError(
-                    f"{resolution} is limited to {max_seconds:g} seconds of audio, got {seconds:.1f} seconds. "
-                    "Use shorter audio or a lower resolution."
-                )
-        else:
-            validate_string(speech["script"], strip_whitespace=True, field_name="script", min_length=1)
-        image_url = await upload_image_to_comfyapi(cls, image, mime_type="image/png", wait_label="Uploading portrait")
-        if speech["speech"] == "audio":
-            speech_fields = {"audio": await _upload_audio(cls, speech["audio"])}
-        else:
-            speech_fields = {
-                "voice_script": speech["script"],
-                "voice": speech["voice"],
-                "voice_language": speech["language"],
-                "voice_prompt": speech["voice_prompt"].strip() or None,
-            }
-        return await _generate_video(
-            cls,
-            "p-video-2-pro-avatar",
-            PrunaPredictionRequest(
-                input=PrunaAvatarInput(
-                    image=image_url,
-                    prompt=prompt.strip() or None,
-                    prompt_upsampling=enhance_prompt,
-                    resolution=resolution,
-                    seed=seed,
-                    **speech_fields,
-                )
-            ),
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class PrunaExtension(ComfyExtension):

@@ -1,27 +1,6 @@
-import json
-import re
-import uuid
-
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
-from comfy_api_nodes.apis.fishaudio import (
-    FishAudioASRRequest,
-    FishAudioASRResponse,
-    FishAudioCreateModelRequest,
-    FishAudioCreateModelResponse,
-    FishAudioProsody,
-    FishAudioTTSRequest,
-)
-from comfy_api_nodes.util import (
-    ApiEndpoint,
-    audio_bytes_to_audio_input,
-    audio_ndarray_to_bytesio,
-    audio_tensor_to_contiguous_ndarray,
-    sync_op,
-    sync_op_raw,
-    validate_string,
-)
+from comfy_api.latest import IO, ComfyExtension
 
 FISHAUDIO_VOICE = "FISHAUDIO_VOICE"
 
@@ -48,24 +27,6 @@ FISHAUDIO_VOICES = [
 ]
 
 FISHAUDIO_VOICE_MAP = {label: voice_id for voice_id, label in FISHAUDIO_VOICES}
-
-MAX_REFERENCE_AUDIO_SECONDS = 270
-
-
-def _rewrite_voice_tags(text: str, voice_count: int) -> tuple[str, set[int]]:
-    referenced: set[int] = set()
-
-    def repl(match: re.Match) -> str:
-        index = int(match.group(1))
-        if index < 1 or index > voice_count:
-            raise ValueError(
-                f"@Voice{index} does not match any connected voice ({voice_count} connected)."
-            )
-        referenced.add(index)
-        return f"<|speaker:{index - 1}|>"
-
-    rewritten = re.sub(r"(?<!\S)@voice([0-9]+)\b", repl, text, flags=re.IGNORECASE)
-    return rewritten, referenced
 
 
 def _sampling_inputs() -> list:
@@ -240,75 +201,12 @@ class FishAudioTextToSpeech(IO.ComfyNode):
             outputs=[
                 IO.Audio.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["text", "model"]),
-                expr="""
-                (
-                  $t := widgets.text;
-                  $rate := widgets.model = "drama-3" ? 35.75 : 21.45;
-                  $type($t) = "string"
-                    ? (
-                        $bytes := $length($t) + 2 * $count($match($t, /[^\\x00-\\x7F]/));
-                        {"type":"usd","usd": $bytes * $rate / 1000000, "format":{"approximate":true}}
-                      )
-                    : {"type":"usd","usd": $rate / 1000, "format":{"approximate":true, "suffix":"/1K bytes"}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        text: str,
-        model: dict,
-        seed: int,
-    ) -> IO.NodeOutput:
-        validate_string(text, field_name="text", min_length=1)
-        model_name = model["model"]
-        if model_name == "s1":
-            voices = [model["voice"]] if model.get("voice") else []
-        else:
-            voices = [model["voices"][key] for key in model["voices"]]
-        rewritten, referenced = _rewrite_voice_tags(text, len(voices))
-        if len(voices) >= 2:
-            missing = [i for i in range(1, len(voices) + 1) if i not in referenced]
-            if missing:
-                raise ValueError(
-                    "With multiple voices, the text must mark speaker changes with tags for "
-                    "each connected voice; missing: " + ", ".join(f"@Voice{i}" for i in missing)
-                )
-        reference_id: str | list[str] | None = None
-        if len(voices) == 1:
-            reference_id = voices[0]
-        elif voices:
-            reference_id = voices
-        request = FishAudioTTSRequest(
-            text=rewritten,
-            reference_id=reference_id,
-            temperature=model.get("temperature"),
-            top_p=model.get("top_p"),
-            prosody=FishAudioProsody(speed=model["speed"], volume=model["volume"]),
-            normalize=model["normalize"],
-        )
-        response = await sync_op_raw(
-            cls,
-            ApiEndpoint(
-                path="/proxy/fishaudio/v1/tts",
-                method="POST",
-                headers={"model": model_name},
-            ),
-            data=request,
-            as_binary=True,
-            asset_urls=True,
-        )
-        return IO.NodeOutput(audio_bytes_to_audio_input(response))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class FishAudioSpeechToText(IO.ComfyNode):
@@ -348,53 +246,12 @@ class FishAudioSpeechToText(IO.ComfyNode):
                 IO.String.Output(id="language_code", display_name="language_code"),
                 IO.String.Output(id="segments_json", display_name="segments_json"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model"]),
-                expr="""
-                (
-                  $rate := widgets.model = "transcribe-1-pro"
-                    ? 0.00858
-                    : ($now() < "2027-01-01T08:00:00.000Z" ? 0.00143 : 0.2288 / 60);
-                  {"type":"usd","usd": $rate,"format":{"approximate":true,"suffix":"/minute"}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        audio: Input.Audio,
-        language: str,
-        precise_timestamps: bool,
-        model: str = "transcribe-1-pro",
-    ) -> IO.NodeOutput:
-        audio_data_np = audio_tensor_to_contiguous_ndarray(audio["waveform"])
-        audio_bytes_io = audio_ndarray_to_bytesio(audio_data_np, audio["sample_rate"], "mp4", "aac")
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/fishaudio/v1/asr", method="POST", headers={"model": model}),
-            response_model=FishAudioASRResponse,
-            data=FishAudioASRRequest(
-                language=language.strip() or None,
-                ignore_timestamps=not precise_timestamps,
-                diarize=False,
-                tag_audio_events=False,
-            ),
-            files={"audio": ("audio.mp4", audio_bytes_io, "audio/mp4")},
-            content_type="multipart/form-data",
-        )
-        segments_json = json.dumps(
-            [s.model_dump(exclude_none=True) for s in (response.segments or [])],
-            indent=2,
-        )
-        return IO.NodeOutput(response.text or "", response.language_code or "", segments_json)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class FishAudioInstantVoiceClone(IO.ComfyNode):
@@ -427,48 +284,12 @@ class FishAudioInstantVoiceClone(IO.ComfyNode):
             outputs=[
                 IO.Custom(FISHAUDIO_VOICE).Output(display_name="voice"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(expr="""{"type":"usd","usd":0}"""),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        files: IO.Autogrow.Type,
-        enhance_audio_quality: bool,
-    ) -> IO.NodeOutput:
-        total_seconds = 0.0
-        for key in files:
-            audio = files[key]
-            total_seconds += audio["waveform"].shape[-1] / audio["sample_rate"]
-        if total_seconds >= MAX_REFERENCE_AUDIO_SECONDS:
-            raise ValueError(
-                f"Total reference audio is {total_seconds:.0f} seconds; "
-                f"it must be under {MAX_REFERENCE_AUDIO_SECONDS} seconds."
-            )
-        file_tuples: list[tuple[str, tuple[str, bytes, str]]] = []
-        for key in files:
-            audio = files[key]
-            audio_data_np = audio_tensor_to_contiguous_ndarray(audio["waveform"])
-            audio_bytes_io = audio_ndarray_to_bytesio(audio_data_np, audio["sample_rate"], "mp4", "aac")
-            file_tuples.append(("voices", (f"{key}.mp4", audio_bytes_io.getvalue(), "audio/mp4")))
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/fishaudio/model", method="POST"),
-            response_model=FishAudioCreateModelResponse,
-            data=FishAudioCreateModelRequest(
-                title=str(uuid.uuid4()),
-                enhance_audio_quality=enhance_audio_quality,
-            ),
-            files=file_tuples,
-            content_type="multipart/form-data",
-        )
-        return IO.NodeOutput(response.id)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class FishAudioExtension(ComfyExtension):

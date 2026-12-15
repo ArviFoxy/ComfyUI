@@ -1,25 +1,6 @@
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
-from comfy_api_nodes.apis.sync_so import (
-    SyncActiveSpeakerDetection,
-    SyncGeneration,
-    SyncGenerationOptions,
-    SyncGenerationRequest,
-    SyncInputItem,
-)
-from comfy_api_nodes.util import (
-    download_url_to_video_output,
-    downscale_image_tensor,
-    downscale_image_tensor_by_max_side,
-    get_image_dimensions,
-    get_number_of_images,
-    router_op,
-    upload_audio_to_comfyapi,
-    upload_image_to_comfyapi,
-    upload_video_to_comfyapi,
-    validate_audio_duration,
-)
+from comfy_api.latest import IO, ComfyExtension
 
 
 class SyncLipSyncNode(IO.ComfyNode):
@@ -121,65 +102,12 @@ class SyncLipSyncNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.19019,"format":{"approximate":true,"suffix":"/second"}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        video: Input.Video,
-        audio: Input.Audio,
-        seed: int,
-        model: dict,
-    ) -> IO.NodeOutput:
-        try:
-            width, height = video.get_dimensions()
-        except Exception:
-            width = height = None
-        if width and height and (max(width, height) > 4096 or width * height > 4096 * 2160):
-            raise ValueError(
-                f"sync.so rejects videos above 4K (4096x2160); got {width}x{height}. Downscale the video first."
-            )
-        validate_audio_duration(audio, max_duration=600)
-
-        if model["speaker_selection"] == "auto-detect":
-            speaker_detection = SyncActiveSpeakerDetection(auto_detect=True)
-        elif model["speaker_selection"] == "coordinates":
-            speaker_detection = SyncActiveSpeakerDetection(
-                frame_number=model["speaker_frame"],
-                coordinates=[model["speaker_x"], model["speaker_y"]],
-            )
-        else:
-            speaker_detection = None
-
-        video_url = await upload_video_to_comfyapi(cls, video, max_duration=600)
-        audio_url = await upload_audio_to_comfyapi(cls, audio)
-
-        generation = await router_op(
-            cls,
-            "synclabs/sync-3",
-            response_model=SyncGeneration,
-            data=SyncGenerationRequest(
-                model=model["model"],
-                input=[
-                    SyncInputItem(type="video", url=video_url),
-                    SyncInputItem(type="audio", url=audio_url),
-                ],
-                options=SyncGenerationOptions(
-                    sync_mode=model["sync_mode"],
-                    active_speaker_detection=speaker_detection,
-                ),
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(generation.outputUrl))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class SyncTalkingImageNode(IO.ComfyNode):
@@ -271,73 +199,12 @@ class SyncTalkingImageNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.19019,"format":{"approximate":true,"suffix":"/second"}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: Input.Image,
-        audio: Input.Audio,
-        prompt: str,
-        seed: int,
-        model: dict,
-    ) -> IO.NodeOutput:
-        if get_number_of_images(image) != 1:
-            raise ValueError("Exactly one image is required; got a batch. Pick one frame first.")
-        validate_audio_duration(audio, max_duration=600)
-
-        height, width = get_image_dimensions(image)
-        speaker_x, speaker_y = model["speaker_x"], model["speaker_y"]
-        if max(width, height) > 4096 or width * height > 4096 * 2160:
-            if not model["auto_downscale"]:
-                raise ValueError(
-                    f"sync.so rejects images above 4K (4096x2160); got {width}x{height}. "
-                    "Downscale the image first or enable auto_downscale."
-                )
-            image = downscale_image_tensor(image, total_pixels=4096 * 2160)
-            image = downscale_image_tensor_by_max_side(image, max_side=4096)
-            new_height, new_width = get_image_dimensions(image)
-            # speaker coordinates are given in the original image's pixel space
-            speaker_x = min(new_width - 1, round(speaker_x * new_width / width))
-            speaker_y = min(new_height - 1, round(speaker_y * new_height / height))
-
-        if model["speaker_selection"] == "coordinates":
-            speaker_detection = SyncActiveSpeakerDetection(
-                frame_number=0,  # images have a single frame; auto_detect is rejected by the API
-                coordinates=[speaker_x, speaker_y],
-            )
-        else:
-            speaker_detection = None
-
-        image_url = await upload_image_to_comfyapi(cls, image, mime_type="image/png", total_pixels=None)
-        audio_url = await upload_audio_to_comfyapi(cls, audio)
-
-        generation = await router_op(
-            cls,
-            "synclabs/sync-3",
-            response_model=SyncGeneration,
-            data=SyncGenerationRequest(
-                model=model["model"],
-                input=[
-                    SyncInputItem(type="image", url=image_url),
-                    SyncInputItem(type="audio", url=audio_url),
-                ],
-                options=SyncGenerationOptions(
-                    i2v_prompt=prompt.strip() or None,
-                    active_speaker_detection=speaker_detection,
-                ),
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(generation.outputUrl))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class SyncExtension(ComfyExtension):

@@ -102,8 +102,8 @@ def queue_prompt(prompt):
     # p["extra_data"] = {
     #     "api_key_comfy_org": "comfyui-87d01e28d*******************************************************"  # replace with real key
     # }
-    # See: https://docs.comfy.org/tutorials/api-nodes/overview
-    # Generate a key here: https://platform.comfy.org/login
+    # See: https://docs.disabled.invalid/tutorials/api-nodes/overview
+    # Generate a key here: https://platform.disabled.invalid/login
 
     data = json.dumps(p).encode('utf-8')
     req =  request.Request("http://127.0.0.1:8188/prompt", data=data)

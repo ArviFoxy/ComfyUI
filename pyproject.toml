@@ -6,9 +6,9 @@ license = { file = "LICENSE" }
 requires-python = ">=3.10"
 
 [project.urls]
-homepage = "https://www.comfy.org/"
+homepage = "https://www.disabled.invalid/"
 repository = "https://github.com/comfyanonymous/ComfyUI"
-documentation = "https://docs.comfy.org/"
+documentation = "https://docs.disabled.invalid/"
 
 [tool.ruff]
 lint.select = [

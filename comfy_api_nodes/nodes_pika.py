@@ -1,42 +1,8 @@
-import re
-import uuid
-from io import BytesIO
-
-import av
-from pydantic import BaseModel
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input, Types
-from comfy_api_nodes.apis.pika import (
-    PikaH3FlexImageRequest,
-    PikaH3FlexReference,
-    PikaH3FlexReferenceRequest,
-    PikaH3FlexRequest,
-    PikaJob,
-    PikaJobOutput,
-    PikaMusicRequest,
-    PikaSFXRequest,
-    PikaSoundtrackRequest,
-)
-from comfy_api_nodes.util import (
-    ApiEndpoint,
-    audio_bytes_to_audio_input,
-    download_url_as_bytesio,
-    download_url_to_video_output,
-    poll_op,
-    sync_op,
-    upload_audio_to_comfyapi,
-    upload_file_to_comfyapi,
-    upload_image_to_comfyapi,
-    upload_video_to_comfyapi,
-    validate_audio_duration,
-    validate_string,
-    validate_video_duration,
-)
+from comfy_api.latest import IO, ComfyExtension
 
 PIKA_H3_FLEX_ASPECT_RATIOS = ["auto", "21:9", "16:9", "3:2", "4:3", "5:4", "1:1", "4:5", "3:4", "2:3", "9:16", "9:21"]
-PIKA_H3_FLEX_REF_TAG_RE = re.compile(r"@(?P<kind>image|video|audio)(?P<idx>\d*)(?!\w)", re.IGNORECASE | re.ASCII)
-PIKA_H3_FLEX_REF_LABELS = {"image": "Picture", "video": "Video", "audio": "Audio"}
 
 
 def _seed_input() -> IO.Int.Input:
@@ -85,83 +51,6 @@ def _h3_flex_settings_inputs(aspect_ratio_tooltip: str) -> list[IO.Input]:
     ]
 
 
-def _resolve_ref_tags(prompt: str, counts: dict[str, int]) -> str:
-    parts = []
-    pos = 0
-    prev_end = -1
-    for match in PIKA_H3_FLEX_REF_TAG_RE.finditer(prompt):
-        start = match.start()
-        if (
-            start > 0
-            and start != prev_end
-            and prompt[start - 1].isascii()
-            and (prompt[start - 1].isalnum() or prompt[start - 1] == "_")
-        ):
-            continue
-        kind = match.group("kind").lower()
-        idx = int(match.group("idx") or 1)
-        if not 1 <= idx <= counts[kind]:
-            raise ValueError(
-                f"The prompt references @{kind.capitalize()}{idx}, but {counts[kind]} {kind} input(s) are available."
-            )
-        parts.append(prompt[pos:start])
-        parts.append(f"<{PIKA_H3_FLEX_REF_LABELS[kind]} {idx}>")
-        pos = match.end()
-        prev_end = match.end()
-    parts.append(prompt[pos:])
-    return "".join(parts)
-
-
-async def _upload_reference_video(cls: type[IO.ComfyNode], video: Input.Video, keep_audio: bool, label: str) -> str:
-    if keep_audio:
-        return await upload_video_to_comfyapi(cls, video, wait_label=label)
-    source = BytesIO()
-    video.save_to(source, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264)
-    source.seek(0)
-    silent = BytesIO()
-    with av.open(source) as src, av.open(silent, mode="w", format="mp4") as dst:
-        src_stream = src.streams.video[0]
-        dst_stream = dst.add_stream_from_template(src_stream)
-        for packet in src.demux(src_stream):
-            if packet.dts is not None:
-                packet.stream = dst_stream
-                dst.mux(packet)
-    silent.seek(0)
-    return await upload_file_to_comfyapi(cls, silent, f"{uuid.uuid4()}.mp4", "video/mp4", label)
-
-
-async def _pika_job(cls: type[IO.ComfyNode], path: str, request: BaseModel) -> PikaJobOutput:
-    job = await sync_op(
-        cls,
-        ApiEndpoint(path=f"/proxy/pika/v1/media/pika/{path}", method="POST"),
-        response_model=PikaJob,
-        data=request,
-    )
-    job = await poll_op(
-        cls,
-        ApiEndpoint(path=f"/proxy/pika/v1/media/jobs/{job.id}"),
-        response_model=PikaJob,
-        status_extractor=lambda r: r.status,
-        completed_statuses=["completed"],
-        failed_statuses=["failed"],
-        queued_statuses=["queued"],
-    )
-    if job.output is None:
-        raise Exception(f"Pika returned no output for job {job.id}.")
-    return job.output
-
-
-async def _pika_video(cls: type[IO.ComfyNode], path: str, request: BaseModel) -> IO.NodeOutput:
-    output = await _pika_job(cls, path, request)
-    return IO.NodeOutput(await download_url_to_video_output(output.video.url, cls=cls))
-
-
-async def _pika_audio(cls: type[IO.ComfyNode], path: str, request: BaseModel) -> IO.NodeOutput:
-    output = await _pika_job(cls, path, request)
-    audio = await download_url_as_bytesio(output.audio.url, cls=cls)
-    return IO.NodeOutput(audio_bytes_to_audio_input(audio.getvalue()))
-
-
 class PikaH3FlexVideoNode(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -179,60 +68,12 @@ class PikaH3FlexVideoNode(IO.ComfyNode):
                 *_h3_flex_settings_inputs("auto follows the first connected frame, otherwise the prompt."),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[IO.Hidden.auth_token_comfy_org, IO.Hidden.api_key_comfy_org, IO.Hidden.unique_id],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["resolution", "duration"]),
-                expr="""
-                (
-                  $res := widgets.resolution;
-                  $d := widgets.duration;
-                  $rate := $lookup({"480p": 0.0143, "768p": 0.0286, "1080p": 0.05005, "2k": 0.0572, "4k": 0.1144}, $res);
-                  $type($d) = "number"
-                    ? {"type":"usd","usd": $rate * (($res = "480p" or $res = "768p")
-                        ? $d : ($ceil((24 * $d - 5) / 17) * 17 + 5) / 24)}
-                    : {"type":"usd","usd": $rate,"format":{"suffix":"/second"}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        resolution: str,
-        aspect_ratio: str,
-        duration: int,
-        rewrite_prompt: bool,
-        seed: int,
-        first_frame: Input.Image | None = None,
-        last_frame: Input.Image | None = None,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, min_length=1, max_length=8000)
-        settings = {
-            "prompt": prompt,
-            "duration": duration,
-            "aspect_ratio": aspect_ratio,
-            "resolution": resolution,
-            "seed": seed,
-            "rewrite": rewrite_prompt,
-        }
-        if first_frame is None and last_frame is None:
-            return await _pika_video(cls, "pika-h3-flex/text-to-video", PikaH3FlexRequest(**settings))
-        return await _pika_video(
-            cls,
-            "pika-h3-flex/image-to-video",
-            PikaH3FlexImageRequest(
-                **settings,
-                image=None
-                if first_frame is None
-                else await upload_image_to_comfyapi(cls, first_frame, wait_label="Uploading first frame"),
-                last_frame_image=None
-                if last_frame is None
-                else await upload_image_to_comfyapi(cls, last_frame, wait_label="Uploading last frame"),
-            ),
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class PikaH3FlexReferenceVideoNode(IO.ComfyNode):
@@ -298,92 +139,12 @@ class PikaH3FlexReferenceVideoNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[IO.Hidden.auth_token_comfy_org, IO.Hidden.api_key_comfy_org, IO.Hidden.unique_id],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["resolution", "duration"], input_groups=["reference_videos"]),
-                expr="""
-                (
-                  $res := widgets.resolution;
-                  $d := widgets.duration;
-                  $rate := $lookup({"480p": 0.0429, "768p": 0.0858, "1080p": 0.10725, "2k": 0.1144, "4k": 0.143}, $res);
-                  $vidsRaw := $lookup(inputGroups, "reference_videos");
-                  $vids := $vidsRaw ? $vidsRaw : 0;
-                  $type($d) != "number"
-                    ? {"type":"usd","usd": $rate,"format":{"suffix":"/second"}}
-                    : (
-                        $base := $rate * (($res = "480p" or $res = "768p")
-                          ? $d : ($ceil((24 * $d - 5) / 17) * 17 + 5) / 24);
-                        $vids > 0
-                          ? {"type":"range_usd","min_usd": $base + $vids * 2 * $rate,"max_usd": $base + 15 * $rate,
-                             "format":{"approximate": true}}
-                          : {"type":"usd","usd": $base}
-                      )
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        reference_images: dict,
-        reference_videos: dict,
-        reference_audios: dict,
-        prompt: str,
-        reference_video_audio: bool,
-        resolution: str,
-        aspect_ratio: str,
-        duration: int,
-        rewrite_prompt: bool,
-        seed: int,
-    ) -> IO.NodeOutput:
-        if not reference_images and not reference_videos:
-            raise ValueError("At least one reference image or video is required.")
-        if len(reference_images) + len(reference_videos) + len(reference_audios) > 12:
-            raise ValueError("At most 12 references are supported in total.")
-        for video in reference_videos.values():
-            validate_video_duration(video, min_duration=2, max_duration=15)
-        if sum(video.get_duration() for video in reference_videos.values()) > 15:
-            raise ValueError("Reference videos must be at most 15 seconds in total.")
-        for audio in reference_audios.values():
-            validate_audio_duration(audio, min_duration=2, max_duration=15)
-        if sum(audio["waveform"].shape[-1] / audio["sample_rate"] for audio in reference_audios.values()) > 15:
-            raise ValueError("Reference audio must be at most 15 seconds in total.")
-        prompt = _resolve_ref_tags(
-            prompt,
-            {
-                "image": len(reference_images),
-                "video": len(reference_videos),
-                "audio": len(reference_audios) + (len(reference_videos) if reference_video_audio else 0),
-            },
-        )
-        validate_string(prompt, min_length=1, max_length=8000)
-        references = []
-        for i, image in enumerate(reference_images.values(), 1):
-            url = await upload_image_to_comfyapi(cls, image, wait_label=f"Uploading image {i}")
-            references.append(PikaH3FlexReference(type="image", url=url))
-        for audio in reference_audios.values():
-            url = await upload_audio_to_comfyapi(
-                cls, audio, container_format="wav", codec_name="pcm_s16le", mime_type="audio/wav"
-            )
-            references.append(PikaH3FlexReference(type="audio", url=url))
-        for i, video in enumerate(reference_videos.values(), 1):
-            url = await _upload_reference_video(cls, video, reference_video_audio, f"Uploading video {i}")
-            references.append(PikaH3FlexReference(type="video", url=url))
-        return await _pika_video(
-            cls,
-            "pika-h3-flex/reference-to-video",
-            PikaH3FlexReferenceRequest(
-                prompt=prompt,
-                duration=duration,
-                aspect_ratio=aspect_ratio,
-                resolution=resolution,
-                seed=seed,
-                rewrite=rewrite_prompt,
-                references=references,
-            ),
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class PikaSoundtrackNode(IO.ComfyNode):
@@ -408,24 +169,12 @@ class PikaSoundtrackNode(IO.ComfyNode):
                 _audio_seed_input(),
             ],
             outputs=[IO.Video.Output()],
-            hidden=[IO.Hidden.auth_token_comfy_org, IO.Hidden.api_key_comfy_org, IO.Hidden.unique_id],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(expr="""{"type":"usd","usd":0.00715,"format":{"suffix":"/second"}}"""),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, video: Input.Video, instruction: str, seed: int) -> IO.NodeOutput:
-        validate_video_duration(video, max_duration=600)
-        validate_string(instruction, field_name="instruction", max_length=10000)
-        return await _pika_video(
-            cls,
-            "pika-audio/pika-soundtrack",
-            PikaSoundtrackRequest(
-                video=await upload_video_to_comfyapi(cls, video),
-                instruction=instruction or None,
-                seed=seed,
-            ),
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class PikaSFXNode(IO.ComfyNode):
@@ -443,27 +192,12 @@ class PikaSFXNode(IO.ComfyNode):
                 _audio_seed_input(),
             ],
             outputs=[IO.Audio.Output()],
-            hidden=[IO.Hidden.auth_token_comfy_org, IO.Hidden.api_key_comfy_org, IO.Hidden.unique_id],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["duration"]),
-                expr="""
-                (
-                  $d := widgets.duration;
-                  $type($d) = "number"
-                    ? {"type":"usd","usd": 0.000286 * $d}
-                    : {"type":"usd","usd": 0.000286,"format":{"suffix":"/second"}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, prompt: str, duration: float, seed: int) -> IO.NodeOutput:
-        validate_string(prompt, min_length=1, max_length=4000)
-        return await _pika_audio(
-            cls, "pika-audio/pika-sfx", PikaSFXRequest(prompt=prompt, duration=duration, seed=seed)
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class PikaMusicNode(IO.ComfyNode):
@@ -524,39 +258,12 @@ class PikaMusicNode(IO.ComfyNode):
                 ),
             ],
             outputs=[IO.Audio.Output()],
-            hidden=[IO.Hidden.auth_token_comfy_org, IO.Hidden.api_key_comfy_org, IO.Hidden.unique_id],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["mode", "mode.duration"]),
-                expr="""
-                (
-                  $d := $lookup(widgets, "mode.duration");
-                  widgets.mode = "text to music" and $type($d) = "number"
-                    ? {"type":"usd","usd": 0.0003575 * $d}
-                    : {"type":"usd","usd": 0.0003575,"format":{"suffix":"/second"}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, mode: dict) -> IO.NodeOutput:
-        validate_string(mode["prompt"], min_length=1, max_length=4000)
-        validate_string(mode["lyrics"], field_name="lyrics", max_length=8000)
-        is_cover = mode["mode"] == "cover"
-        return await _pika_audio(
-            cls,
-            "pika-audio/pika-music",
-            PikaMusicRequest(
-                mode="music_cover" if is_cover else "text_to_music",
-                prompt=mode["prompt"],
-                lyrics=mode["lyrics"] or None,
-                source_audio=await upload_audio_to_comfyapi(cls, mode["source_audio"]) if is_cover else None,
-                rewrite_prompt=mode["rewrite_prompt"],
-                duration=None if is_cover else mode["duration"],
-                seed=mode["seed"],
-            ),
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class PikaExtension(ComfyExtension):

@@ -12,7 +12,6 @@ if args.list_feature_flags:
 
 import os
 import importlib.util
-import shutil
 import importlib.metadata
 import folder_paths
 import time
@@ -38,7 +37,6 @@ import sys
 from comfy_execution.progress import get_progress_state
 from comfy_execution.utils import get_executing_context
 from comfy_api import feature_flags
-import app.agent_host
 
 if __name__ == "__main__":
     #NOTE: These do not do anything on core ComfyUI, they are for custom nodes.
@@ -58,9 +56,6 @@ if __name__ == "__main__":
 
     if args.enable_asset_hashing and args.disable_assets:
         logging.warning("--enable-asset-hashing is ignored because the assets system is off. Start ComfyUI with --enable-assets, and without --disable-assets, to use it.")
-
-    if args.disable_api_nodes:
-        logging.warning("--disable-api-nodes is deprecated and will be removed in a future version. It currently behaves like --offline. Use --offline to keep the frontend offline, or --disable-partner-nodes to only disable partner nodes.")
 
 faulthandler.enable(file=sys.stderr, all_threads=args.debug_hang)
 if __name__ == "__main__" and args.debug_hang:
@@ -114,24 +109,6 @@ if __name__ == "__main__":
 
     if "rocm" in cuda_malloc.get_torch_version_noimport():
         os.environ['OCL_SET_SVM_SIZE'] = '4194304'  # 4TB. Much larger than the ROCM 64GB/256GB defaults for Aimdos liberal VA use
-
-
-def handle_comfyui_manager_unavailable():
-    manager_req_path = os.path.join(os.path.dirname(os.path.abspath(folder_paths.__file__)), "manager_requirements.txt")
-    uv_available = shutil.which("uv") is not None
-
-    pip_cmd = f"{sys.executable} -m pip install -r {manager_req_path}"
-    msg = f"\n\nTo use the `--enable-manager` feature, the `comfyui-manager` package must be installed first.\ncommand:\n\t{pip_cmd}"
-    if uv_available:
-        msg += f"\nor using uv:\n\tuv pip install -r {manager_req_path}"
-    msg += "\n"
-    logging.warning(msg)
-    args.enable_manager = False
-
-
-if args.enable_agent:
-    logging.info("[agent-event] flag_enabled")
-    app.agent_host.load()  # a failure stays reported: the agent's paths answer 503 with the reason
 
 
 def apply_custom_paths():
@@ -208,10 +185,6 @@ def execute_prestartup_script():
         for possible_module in possible_modules:
             module_path = os.path.join(custom_node_path, possible_module)
 
-            if args.enable_manager:
-                if comfyui_manager.should_be_disabled(module_path):
-                    continue
-
             if os.path.isfile(module_path) or module_path.endswith(".disabled") or module_path == "__pycache__":
                 continue
 
@@ -241,18 +214,6 @@ def execute_prestartup_script():
 governance.initialize()
 apply_custom_paths()
 init_mime_types()
-
-if args.enable_manager:
-    if importlib.util.find_spec("comfyui_manager"):
-        import comfyui_manager
-
-        if not comfyui_manager.__file__ or not comfyui_manager.__file__.endswith('__init__.py'):
-            handle_comfyui_manager_unavailable()
-    else:
-        handle_comfyui_manager_unavailable()
-
-if args.enable_manager:
-    comfyui_manager.prestartup()
 
 execute_prestartup_script()
 
@@ -646,13 +607,9 @@ def start_comfyui(asyncio_loop=None):
         asyncio.set_event_loop(asyncio_loop)
     prompt_server = server.PromptServer(asyncio_loop, asset_manager)
 
-    if args.enable_manager and not args.disable_manager_ui:
-        comfyui_manager.start()
-
     hook_breaker_ac10a0.save_functions()
     asyncio_loop.run_until_complete(nodes.init_extra_nodes(
         init_custom_nodes=(not args.disable_all_custom_nodes) or len(args.whitelist_custom_nodes) > 0,
-        init_api_nodes=not args.disable_partner_nodes
     ))
     disabled_nodes = governance.load_disabled_nodes(args.disabled_nodes_config) if args.disabled_nodes_config else set()
     governance.apply_disabled_nodes(disabled_nodes)
@@ -686,17 +643,7 @@ def start_comfyui(asyncio_loop=None):
             webbrowser.open(f"{scheme}://{address}:{port}")
         call_on_start = startup_server
 
-    if args.enable_agent:
-        open_browser = call_on_start
-
-        def start_agent(scheme, address, port):
-            if open_browser is not None:
-                open_browser(scheme, address, port)
-            app.agent_host.start(prompt_server, scheme, address, port)
-        call_on_start = start_agent
-
     async def start_all():
-        await prompt_server.setup()
         await run(prompt_server, address=args.listen, port=args.port, verbose=not args.dont_print_server, call_on_start=call_on_start)
 
     # Returning these so that other code can integrate with the ComfyUI loop and server
@@ -737,5 +684,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         logging.info("\nStopped server")
     finally:
-        app.agent_host.stop()
         prompt_server.asset_manager.shutdown()

@@ -1,237 +1,20 @@
-import base64
-import uuid
-from io import BytesIO
-
-import aiohttp
-import torch
-from PIL import UnidentifiedImageError
 from typing_extensions import override
 
-from comfy.utils import ProgressBar
 from comfy_api.latest import IO, ComfyExtension
 from comfy_api_nodes.apis.recraft import (
     RECRAFT_STYLE_MATCH_OPTIONS,
     RECRAFT_STYLE_REFERENCES_MAX,
-    RECRAFT_STYLE_REFERENCES_MAX_BYTES,
     RECRAFT_V4_PRO_SIZES,
     RECRAFT_V4_SIZES,
-    RECRAFT_V4_STYLES_MODELS,
-    RECRAFT_V4_VECTOR_MODEL_FOR_STYLE,
     RecraftColor,
     RecraftColorChain,
     RecraftControls,
-    RecraftCreateStyleRequest,
-    RecraftCreateStyleResponse,
-    RecraftImageGenerationRequest,
-    RecraftImageGenerationResponse,
     RecraftImageSize,
     RecraftIO,
     RecraftStyle,
     RecraftStyleV3,
-    RecraftVectorizeRequest,
     get_v3_substyles,
 )
-from comfy_api_nodes.util import (
-    ApiEndpoint,
-    bytesio_to_image_tensor,
-    download_url_as_bytesio,
-    pad_images_to_common_channels,
-    resize_mask_to_image,
-    sync_op,
-    tensor_to_bytesio,
-    validate_string,
-)
-from comfy_extras.nodes_images import SVG
-
-
-async def handle_recraft_file_request(
-    cls: type[IO.ComfyNode],
-    image: torch.Tensor,
-    path: str,
-    mask: torch.Tensor | None = None,
-    total_pixels: int = 4096 * 4096,
-    timeout: int = 1024,
-    request=None,
-) -> list[BytesIO]:
-    """Handle sending common Recraft file-only request to get back file bytes."""
-
-    files = {"image": tensor_to_bytesio(image, total_pixels=total_pixels).read()}
-    if mask is not None:
-        files["mask"] = tensor_to_bytesio(mask, total_pixels=total_pixels).read()
-
-    response = await sync_op(
-        cls,
-        endpoint=ApiEndpoint(path=path, method="POST"),
-        response_model=RecraftImageGenerationResponse,
-        data=request if request else None,
-        files=files,
-        content_type="multipart/form-data",
-        multipart_parser=recraft_multipart_parser,
-    )
-    all_bytesio = []
-    if response.image is not None:
-        all_bytesio.append(await download_url_as_bytesio(response.image.url, timeout=timeout))
-    else:
-        for data in response.data:
-            all_bytesio.append(await download_url_as_bytesio(data.url, timeout=timeout))
-
-    return all_bytesio
-
-
-def recraft_multipart_parser(
-    data,
-    parent_key=None,
-    formatter: type[callable] | None = None,
-    converted_to_check: list[list] | None = None,
-    is_list: bool = False,
-    return_mode: str = "formdata",  # "dict" | "formdata"
-) -> dict | aiohttp.FormData:
-    """
-    Formats data such that multipart/form-data will work with aiohttp library when both files and data are present.
-
-    The OpenAI client that Recraft uses has a bizarre way of serializing lists:
-
-    It does NOT keep track of indeces of each list, so for background_color, that must be serialized as:
-        'background_color[rgb][]' = [0, 0, 255]
-    where the array is assigned to a key that has '[]' at the end, to signal it's an array.
-
-    This has the consequence of nested lists having the exact same key, forcing arrays to merge; all colors inputs fall under the same key:
-        if 1 color  -> 'controls[colors][][rgb][]' = [0, 0, 255]
-        if 2 colors -> 'controls[colors][][rgb][]' = [0, 0, 255, 255, 0, 0]
-        if 3 colors -> 'controls[colors][][rgb][]' = [0, 0, 255, 255, 0, 0, 0, 255, 0]
-        etc.
-    Whoever made this serialization up at OpenAI added the constraint that lists must be of uniform length on objects of same 'type'.
-    """
-    # Modification of a function that handled a different type of multipart parsing, big ups:
-    # https://gist.github.com/kazqvaizer/4cebebe5db654a414132809f9f88067b
-
-    def handle_converted_lists(item, parent_key, lists_to_check=list[list]):
-        # if list already exists, just extend list with data
-        for check_list in lists_to_check:
-            for conv_tuple in check_list:
-                if conv_tuple[0] == parent_key and isinstance(conv_tuple[1], list):
-                    conv_tuple[1].append(formatter(item))
-                    return True
-        return False
-
-    if converted_to_check is None:
-        converted_to_check = []
-
-    effective_mode = return_mode if parent_key is None else "dict"
-    if formatter is None:
-        formatter = lambda v: v  # Multipart representation of value
-
-    if not isinstance(data, dict):
-        # if list already exists, just extend list with data
-        added = handle_converted_lists(data, parent_key, converted_to_check)
-        if added:
-            return {}
-        # otherwise if is_list, create new list with data
-        if is_list:
-            return {parent_key: [formatter(data)]}
-        # return new key with data
-        return {parent_key: formatter(data)}
-
-    converted = []
-    next_check = [converted]
-    next_check.extend(converted_to_check)
-
-    for key, value in data.items():
-        current_key = key if parent_key is None else f"{parent_key}[{key}]"
-        if isinstance(value, dict):
-            converted.extend(recraft_multipart_parser(value, current_key, formatter, next_check).items())
-        elif isinstance(value, list):
-            for ind, list_value in enumerate(value):
-                iter_key = f"{current_key}[]"
-                converted.extend(
-                    recraft_multipart_parser(list_value, iter_key, formatter, next_check, is_list=True).items()
-                )
-        else:
-            converted.append((current_key, formatter(value)))
-
-    if effective_mode == "formdata":
-        fd = aiohttp.FormData()
-        for k, v in dict(converted).items():
-            if isinstance(v, list):
-                for item in v:
-                    fd.add_field(k, str(item))
-            else:
-                fd.add_field(k, str(v))
-        return fd
-    return dict(converted)
-
-
-class handle_recraft_image_output:
-    """
-    Catch an exception related to receiving SVG data instead of image, when Infinite Style Library style_id is in use.
-    """
-
-    def __init__(self):
-        pass
-
-    def __enter__(self):
-        pass
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type is not None and exc_type is UnidentifiedImageError:
-            raise Exception(
-                "Received output data was not an image; likely an SVG. "
-                "If you used style_id, make sure it is not a Vector art style."
-            )
-
-
-def style_reference_images(images: IO.Autogrow.Type | None) -> list[torch.Tensor]:
-    references = []
-    for batch in (images or {}).values():
-        if batch is None:
-            continue
-        if batch.ndim == 3:
-            batch = batch.unsqueeze(0)
-        references.extend(batch[i] for i in range(batch.shape[0]))
-    return references
-
-
-def encode_style_references(references: list[torch.Tensor]) -> list[bytes]:
-    if not references:
-        raise ValueError("At least one style reference image is required.")
-    if len(references) > RECRAFT_STYLE_REFERENCES_MAX:
-        raise ValueError(
-            f"At most {RECRAFT_STYLE_REFERENCES_MAX} style reference images are allowed; got {len(references)}."
-        )
-    encoded = []
-    total_size = 0
-    for reference in references:
-        data = tensor_to_bytesio(reference, total_pixels=2048 * 2048, mime_type="image/webp").read()
-        total_size += len(data)
-        if total_size > RECRAFT_STYLE_REFERENCES_MAX_BYTES:
-            raise ValueError("Total size of style reference images exceeds the 10 MB limit.")
-        encoded.append(data)
-    return encoded
-
-
-def resolve_v4_style(
-    model: str, style_id: str, style_references: IO.Autogrow.Type | None
-) -> tuple[str | None, list[str] | None]:
-    style_id = style_id.strip()
-    references = style_reference_images(style_references)
-    if style_id and references:
-        raise ValueError("Provide either a style_id or style reference images, not both.")
-    if style_id:
-        try:
-            uuid.UUID(style_id)
-        except ValueError:
-            raise ValueError(f"style_id must be a UUID; got '{style_id}'.") from None
-        return style_id, None
-    if references:
-        return None, [
-            f"data:image/webp;base64,{base64.b64encode(data).decode()}"
-            for data in encode_style_references(references)
-        ]
-    if model in RECRAFT_V4_STYLES_MODELS:
-        raise ValueError(
-            f"Model '{model}' always requires a style: connect style reference images or provide a style_id."
-        )
-    return None, None
 
 
 class RecraftColorRGBNode(IO.ComfyNode):
@@ -326,25 +109,6 @@ class RecraftStyleV3DigitalIllustrationNode(RecraftStyleV3RealisticImageNode):
         )
 
 
-class RecraftStyleV3VectorIllustrationNode(RecraftStyleV3RealisticImageNode):
-    RECRAFT_STYLE = RecraftStyleV3.vector_illustration
-
-    @classmethod
-    def define_schema(cls):
-        return IO.Schema(
-            node_id="RecraftStyleV3VectorIllustrationNode",
-            display_name="Recraft Style - Vector Illustration",
-            category="partner/image/Recraft",
-            description="Select vector_illustration style and optional substyle.",
-            inputs=[
-                IO.Combo.Input("substyle", options=get_v3_substyles(cls.RECRAFT_STYLE)),
-            ],
-            outputs=[
-                IO.Custom(RecraftIO.STYLEV3).Output(display_name="recraft_style"),
-            ],
-        )
-
-
 class RecraftStyleV3LogoRasterNode(RecraftStyleV3RealisticImageNode):
     RECRAFT_STYLE = RecraftStyleV3.logo_raster
 
@@ -416,43 +180,12 @@ class RecraftCreateStyleNode(IO.ComfyNode):
             outputs=[
                 IO.String.Output(display_name="style_id"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd": 0.00715}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        style: str,
-        images: IO.Autogrow.Type,
-    ) -> IO.NodeOutput:
-        files = []
-        total_size = 0
-        max_total_size = 5 * 1024 * 1024  # 5 MB limit
-        for i, img in enumerate(list(images.values())):
-            file_bytes = tensor_to_bytesio(img, total_pixels=2048 * 2048, mime_type="image/webp").read()
-            total_size += len(file_bytes)
-            if total_size > max_total_size:
-                raise Exception("Total size of all images exceeds 5 MB limit.")
-            files.append((f"file{i + 1}", file_bytes))
-
-        response = await sync_op(
-            cls,
-            endpoint=ApiEndpoint(path="/proxy/recraft/styles", method="POST"),
-            response_model=RecraftCreateStyleResponse,
-            files=files,
-            data=RecraftCreateStyleRequest(style=style),
-            content_type="multipart/form-data",
-        )
-
-        return IO.NodeOutput(response.id)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class RecraftV4CreateStyleNode(IO.ComfyNode):
@@ -493,39 +226,12 @@ class RecraftV4CreateStyleNode(IO.ComfyNode):
             outputs=[
                 IO.String.Output(display_name="style_id"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd": 0.00715}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        images: IO.Autogrow.Type,
-    ) -> IO.NodeOutput:
-        files = [
-            (f"file{i + 1}", data)
-            for i, data in enumerate(encode_style_references(style_reference_images(images)))
-        ]
-        response = await sync_op(
-            cls,
-            endpoint=ApiEndpoint(path="/proxy/recraft/styles", method="POST"),
-            response_model=RecraftCreateStyleResponse,
-            files=files,
-            data=RecraftCreateStyleRequest(
-                style="vector_illustration" if model.endswith("_vector") else "any",
-                model=model,
-            ),
-            content_type="multipart/form-data",
-        )
-        return IO.NodeOutput(response.id)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class RecraftTextToImageNode(IO.ComfyNode):
@@ -577,66 +283,12 @@ class RecraftTextToImageNode(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["n"]),
-                expr="""{"type":"usd","usd": 0.0572 * widgets.n}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        size: str,
-        n: int,
-        seed,
-        recraft_style: RecraftStyle = None,
-        negative_prompt: str = None,
-        recraft_controls: RecraftControls = None,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=False, min_length=1, max_length=1000)
-        default_style = RecraftStyle(RecraftStyleV3.realistic_image)
-        if recraft_style is None:
-            recraft_style = default_style
-
-        controls_api = None
-        if recraft_controls:
-            controls_api = recraft_controls.create_api_model()
-
-        if not negative_prompt:
-            negative_prompt = None
-
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/recraft/image_generation", method="POST"),
-            response_model=RecraftImageGenerationResponse,
-            data=RecraftImageGenerationRequest(
-                prompt=prompt,
-                negative_prompt=negative_prompt,
-                model="recraftv3",
-                size=size,
-                n=n,
-                style=recraft_style.style,
-                substyle=recraft_style.substyle,
-                style_id=recraft_style.style_id,
-                controls=controls_api,
-            ),
-        )
-        images = []
-        for data in response.data:
-            with handle_recraft_image_output():
-                image = bytesio_to_image_tensor(await download_url_as_bytesio(data.url, timeout=1024))
-            if len(image.shape) < 4:
-                image = image.unsqueeze(0)
-            images.append(image)
-
-        return IO.NodeOutput(torch.cat(images, dim=0))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class RecraftImageToImageNode(IO.ComfyNode):
@@ -692,69 +344,12 @@ class RecraftImageToImageNode(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["n"]),
-                expr="""{"type":"usd","usd": 0.0572 * widgets.n}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: torch.Tensor,
-        prompt: str,
-        n: int,
-        strength: float,
-        seed,
-        recraft_style: RecraftStyle = None,
-        negative_prompt: str = None,
-        recraft_controls: RecraftControls = None,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=False, max_length=1000)
-        default_style = RecraftStyle(RecraftStyleV3.realistic_image)
-        if recraft_style is None:
-            recraft_style = default_style
-
-        controls_api = None
-        if recraft_controls:
-            controls_api = recraft_controls.create_api_model()
-
-        if not negative_prompt:
-            negative_prompt = None
-
-        request = RecraftImageGenerationRequest(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            model="recraftv3",
-            n=n,
-            strength=round(strength, 2),
-            style=recraft_style.style,
-            substyle=recraft_style.substyle,
-            style_id=recraft_style.style_id,
-            controls=controls_api,
-        )
-
-        images = []
-        total = image.shape[0]
-        pbar = ProgressBar(total)
-        for i in range(total):
-            sub_bytes = await handle_recraft_file_request(
-                cls,
-                image=image[i],
-                path="/proxy/recraft/images/imageToImage",
-                request=request,
-            )
-            with handle_recraft_image_output():
-                images.append(torch.cat([bytesio_to_image_tensor(x) for x in sub_bytes], dim=0))
-            pbar.update(1)
-
-        return IO.NodeOutput(torch.cat(pad_images_to_common_channels(images), dim=0))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class RecraftImageInpaintingNode(IO.ComfyNode):
@@ -797,66 +392,12 @@ class RecraftImageInpaintingNode(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["n"]),
-                expr="""{"type":"usd","usd": 0.0572 * widgets.n}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: torch.Tensor,
-        mask: torch.Tensor,
-        prompt: str,
-        n: int,
-        seed,
-        recraft_style: RecraftStyle = None,
-        negative_prompt: str = None,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=False, max_length=1000)
-        default_style = RecraftStyle(RecraftStyleV3.realistic_image)
-        if recraft_style is None:
-            recraft_style = default_style
-
-        if not negative_prompt:
-            negative_prompt = None
-
-        request = RecraftImageGenerationRequest(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            model="recraftv3",
-            n=n,
-            style=recraft_style.style,
-            substyle=recraft_style.substyle,
-            style_id=recraft_style.style_id,
-        )
-
-        # prepare mask tensor
-        mask = resize_mask_to_image(mask, image, allow_gradient=False, add_channel_dim=True)
-
-        images = []
-        total = image.shape[0]
-        pbar = ProgressBar(total)
-        for i in range(total):
-            sub_bytes = await handle_recraft_file_request(
-                cls,
-                image=image[i],
-                mask=mask[i : i + 1],
-                path="/proxy/recraft/images/inpaint",
-                request=request,
-            )
-            with handle_recraft_image_output():
-                images.append(torch.cat([bytesio_to_image_tensor(x) for x in sub_bytes], dim=0))
-            pbar.update(1)
-
-        return IO.NodeOutput(torch.cat(pad_images_to_common_channels(images), dim=0))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class RecraftTextToVectorNode(IO.ComfyNode):
@@ -902,60 +443,12 @@ class RecraftTextToVectorNode(IO.ComfyNode):
             outputs=[
                 IO.SVG.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["n"]),
-                expr="""{"type":"usd","usd": 0.1144 * widgets.n}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        substyle: str,
-        size: str,
-        n: int,
-        seed,
-        negative_prompt: str = None,
-        recraft_controls: RecraftControls = None,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=False, max_length=1000)
-        # create RecraftStyle so strings will be formatted properly (i.e. "None" will become None)
-        recraft_style = RecraftStyle(RecraftStyleV3.vector_illustration, substyle=substyle)
-
-        controls_api = None
-        if recraft_controls:
-            controls_api = recraft_controls.create_api_model()
-
-        if not negative_prompt:
-            negative_prompt = None
-
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/recraft/image_generation", method="POST"),
-            response_model=RecraftImageGenerationResponse,
-            data=RecraftImageGenerationRequest(
-                prompt=prompt,
-                negative_prompt=negative_prompt,
-                model="recraftv3",
-                size=size,
-                n=n,
-                style=recraft_style.style,
-                substyle=recraft_style.substyle,
-                controls=controls_api,
-            ),
-        )
-        svg_data = []
-        for data in response.data:
-            svg_data.append(await download_url_as_bytesio(data.url, timeout=1024))
-
-        return IO.NodeOutput(SVG(svg_data))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class RecraftVectorizeImageNode(IO.ComfyNode):
@@ -989,39 +482,12 @@ class RecraftVectorizeImageNode(IO.ComfyNode):
             outputs=[
                 IO.SVG.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["version"]),
-                expr="""{"type":"usd","usd": widgets.version = "v1_pro" ? 0.0572 : 0.0143}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: torch.Tensor,
-        version: str = "v1",
-        shape_stacking: str = "hierarchical",
-    ) -> IO.NodeOutput:
-        svgs = []
-        total = image.shape[0]
-        pbar = ProgressBar(total)
-        for i in range(total):
-            sub_bytes = await handle_recraft_file_request(
-                cls,
-                image=image[i],
-                path="/proxy/recraft/images/vectorize",
-                request=RecraftVectorizeRequest(version=version, shape_stacking=shape_stacking),
-            )
-            svgs.append(SVG(sub_bytes))
-            pbar.update(1)
-
-        return IO.NodeOutput(SVG.combine_all(svgs))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class RecraftReplaceBackgroundNode(IO.ComfyNode):
@@ -1057,58 +523,12 @@ class RecraftReplaceBackgroundNode(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.0572}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        image: torch.Tensor,
-        prompt: str,
-        n: int,
-        seed,
-        recraft_style: RecraftStyle = None,
-        negative_prompt: str = None,
-    ) -> IO.NodeOutput:
-        default_style = RecraftStyle(RecraftStyleV3.realistic_image)
-        if recraft_style is None:
-            recraft_style = default_style
-
-        if not negative_prompt:
-            negative_prompt = None
-
-        request = RecraftImageGenerationRequest(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            model="recraftv3",
-            n=n,
-            style=recraft_style.style,
-            substyle=recraft_style.substyle,
-            style_id=recraft_style.style_id,
-        )
-
-        images = []
-        total = image.shape[0]
-        pbar = ProgressBar(total)
-        for i in range(total):
-            sub_bytes = await handle_recraft_file_request(
-                cls,
-                image=image[i],
-                path="/proxy/recraft/images/replaceBackground",
-                request=request,
-            )
-            images.append(torch.cat([bytesio_to_image_tensor(x) for x in sub_bytes], dim=0))
-            pbar.update(1)
-
-        return IO.NodeOutput(torch.cat(pad_images_to_common_channels(images), dim=0))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class RecraftRemoveBackgroundNode(IO.ComfyNode):
@@ -1127,39 +547,15 @@ class RecraftRemoveBackgroundNode(IO.ComfyNode):
                 IO.Image.Output(),
                 IO.Mask.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.0143}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, image: torch.Tensor) -> IO.NodeOutput:
-        images = []
-        total = image.shape[0]
-        pbar = ProgressBar(total)
-        for i in range(total):
-            sub_bytes = await handle_recraft_file_request(
-                cls,
-                image=image[i],
-                path="/proxy/recraft/images/removeBackground",
-            )
-            images.append(torch.cat([bytesio_to_image_tensor(x, mode="RGBA") for x in sub_bytes], dim=0))
-            pbar.update(1)
-
-        images_tensor = torch.cat(images, dim=0)
-        # use alpha channel as masks, in B,H,W format
-        masks_tensor = images_tensor[:, :, :, -1:].squeeze(-1)
-        return IO.NodeOutput(images_tensor, masks_tensor)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class RecraftCrispUpscaleNode(IO.ComfyNode):
-    RECRAFT_PATH = "/proxy/recraft/images/crispUpscale"
 
     @classmethod
     def define_schema(cls):
@@ -1176,36 +572,15 @@ class RecraftCrispUpscaleNode(IO.ComfyNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.00572}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, image: torch.Tensor) -> IO.NodeOutput:
-        images = []
-        total = image.shape[0]
-        pbar = ProgressBar(total)
-        for i in range(total):
-            sub_bytes = await handle_recraft_file_request(
-                cls,
-                image=image[i],
-                path=cls.RECRAFT_PATH,
-            )
-            images.append(torch.cat([bytesio_to_image_tensor(x) for x in sub_bytes], dim=0))
-            pbar.update(1)
-
-        return IO.NodeOutput(torch.cat(pad_images_to_common_channels(images), dim=0))
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class RecraftCreativeUpscaleNode(RecraftCrispUpscaleNode):
-    RECRAFT_PATH = "/proxy/recraft/images/creativeUpscale"
 
     @classmethod
     def define_schema(cls):
@@ -1222,15 +597,7 @@ class RecraftCreativeUpscaleNode(RecraftCrispUpscaleNode):
             outputs=[
                 IO.Image.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.3575}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
 
@@ -1414,73 +781,12 @@ class RecraftV4TextToImageNode(IO.ComfyNode):
                 IO.Image.Output(),
                 IO.String.Output(id="style_id", display_name="style_id"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "n"], input_groups=["style_references"]),
-                expr="""
-                (
-                    $prices := {
-                        "recraftv4_1": 0.05005,
-                        "recraftv4_1_flash": 0.01001,
-                        "recraftv4_1_utility": 0.05005,
-                        "recraftv4_1_pro": 0.3003,
-                        "recraftv4_1_utility_pro": 0.3003,
-                        "recraftv4": 0.0572,
-                        "recraftv4_pro": 0.3575,
-                        "recraftv4_styles": 0.05005,
-                        "recraftv4_styles_pro": 0.143
-                    };
-                    $references := $lookup(inputGroups, "style_references");
-                    $style := ($references ? $references : 0) > 0 ? 0.00715 : 0;
-                    {"type":"usd","usd": $lookup($prices, widgets.model) * widgets.n + $style}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        negative_prompt: str,
-        model: dict,
-        n: int,
-        seed: int,
-        recraft_controls: RecraftControls | None = None,
-        style_id: str = "",
-        style_match: str = "precise",
-        style_references: IO.Autogrow.Type | None = None,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=True, min_length=1, max_length=10000)
-        style_id, style_reference_urls = resolve_v4_style(model["model"], style_id, style_references)
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/recraft/image_generation", method="POST"),
-            response_model=RecraftImageGenerationResponse,
-            data=RecraftImageGenerationRequest(
-                prompt=prompt,
-                model="recraftv4_1_flash_v2" if model["model"] == "recraftv4_1_flash" else model["model"],
-                size=model["size"],
-                n=n,
-                style_id=style_id,
-                style_match=style_match if style_id or style_reference_urls else None,
-                style_reference_urls=style_reference_urls,
-                controls=recraft_controls.create_api_model() if recraft_controls else None,
-            ),
-        )
-        images = []
-        for data in response.data:
-            with handle_recraft_image_output():
-                image = bytesio_to_image_tensor(await download_url_as_bytesio(data.url, timeout=1024))
-            if len(image.shape) < 4:
-                image = image.unsqueeze(0)
-            images.append(image)
-        return IO.NodeOutput(torch.cat(images, dim=0), response.style_id or "")
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class RecraftV4TextToVectorNode(IO.ComfyNode):
@@ -1650,74 +956,12 @@ class RecraftV4TextToVectorNode(IO.ComfyNode):
                 IO.SVG.Output(),
                 IO.String.Output(id="style_id", display_name="style_id"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "n"], input_groups=["style_references"]),
-                expr="""
-                (
-                    $prices := {
-                        "recraftv4_1_vector": 0.1144,
-                        "recraftv4_1_utility_vector": 0.1144,
-                        "recraftv4_1_pro_vector": 0.429,
-                        "recraftv4_1_utility_pro_vector": 0.429,
-                        "recraftv4": 0.1144,
-                        "recraftv4_pro": 0.429,
-                        "recraftv4_styles_vector": 0.0715,
-                        "recraftv4_styles_pro_vector": 0.1716
-                    };
-                    $references := $lookup(inputGroups, "style_references");
-                    $style := ($references ? $references : 0) > 0 ? 0.00715 : 0;
-                    {"type":"usd","usd": $lookup($prices, widgets.model) * widgets.n + $style}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        negative_prompt: str,
-        model: dict,
-        n: int,
-        seed: int,
-        recraft_controls: RecraftControls | None = None,
-        style_id: str = "",
-        style_match: str = "precise",
-        style_references: IO.Autogrow.Type | None = None,
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=True, min_length=1, max_length=10000)
-        model_id = model["model"]
-        style_id, style_reference_urls = resolve_v4_style(model_id, style_id, style_references)
-        has_style = bool(style_id or style_reference_urls)
-        if has_style:
-            model_id = RECRAFT_V4_VECTOR_MODEL_FOR_STYLE.get(model_id, model_id)
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path="/proxy/recraft/image_generation", method="POST"),
-            response_model=RecraftImageGenerationResponse,
-            data=RecraftImageGenerationRequest(
-                prompt=prompt,
-                model=model_id,
-                size=model["size"],
-                n=n,
-                style=None if has_style or model_id.endswith("_vector") else "vector_illustration",
-                substyle=None,
-                style_id=style_id,
-                style_match=style_match if has_style else None,
-                style_reference_urls=style_reference_urls,
-                controls=recraft_controls.create_api_model() if recraft_controls else None,
-            ),
-        )
-        svg_data = []
-        for data in response.data:
-            svg_data.append(await download_url_as_bytesio(data.url, timeout=1024))
-        return IO.NodeOutput(SVG(svg_data), response.style_id or "")
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class RecraftExtension(ComfyExtension):

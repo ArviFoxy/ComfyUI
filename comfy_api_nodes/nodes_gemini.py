@@ -1,33 +1,19 @@
-"""
-API Nodes for Gemini Multimodal LLM Usage via Remote API
-See: https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/inference
-"""
+"""Gemini nodes using the Google AI Studio API."""
 
-import asyncio
 import base64
 import os
 import re
 from fnmatch import fnmatch
 from io import BytesIO
 from typing import Any, Literal
-from urllib.parse import urlparse
 
 import torch
-from PIL import Image
 from typing_extensions import override
 
 import folder_paths
-from comfy_api.latest import IO, ComfyExtension, Input, InputImpl, Types
+from comfy_api.latest import IO, ComfyExtension, Input, Types
 from comfy_api_nodes.apis.gemini import (
     GeminiContent,
-    GeminiDecisionAnswer,
-    GeminiDecisionChoiceQuestion,
-    GeminiDecisionNoulQuestion,
-    GeminiDecisionRequest,
-    GeminiDecisionResponse,
-    GeminiDecisionScoreQuestion,
-    GeminiFile,
-    GeminiFileData,
     GeminiGenerateContentRequest,
     GeminiGenerationConfig,
     GeminiGenerateContentResponse,
@@ -35,13 +21,6 @@ from comfy_api_nodes.apis.gemini import (
     GeminiImageGenerateContentRequest,
     GeminiImageGenerationConfig,
     GeminiInlineData,
-    GeminiInteraction,
-    GeminiInteractionGenerationConfig,
-    GeminiInteractionMediaPart,
-    GeminiInteractionRequest,
-    GeminiInteractionResponseFormat,
-    GeminiInteractionTextPart,
-    GeminiInteractionVideoConfig,
     GeminiMimeType,
     GeminiMultiSpeakerVoiceConfig,
     GeminiPart,
@@ -59,42 +38,20 @@ from comfy_api_nodes.apis.gemini import (
     GeminiVoiceConfig,
 )
 from comfy_api_nodes.apis.gemini_voices import GEMINI_TTS_VOICES
+from comfy_api_nodes.google_client import generate_content
 from comfy_api_nodes.util import (
-    ApiEndpoint,
     audio_bytes_to_audio_input,
     audio_to_base64_string,
     bytesio_to_image_tensor,
-    download_url_to_bytesio,
-    download_url_to_image_tensor,
-    download_url_to_video_output,
     get_number_of_images,
     pad_images_to_common_channels,
-    pil_to_bytesio,
-    poll_op,
-    router_op,
-    sync_op,
-    sync_op_raw,
     tensor_to_base64_string,
-    tensor_to_pil,
-    upload_audio_to_comfyapi,
-    upload_image_to_comfyapi,
-    upload_images_to_comfyapi,
-    upload_video_to_comfyapi,
     validate_string,
-    validate_video_duration,
     video_to_base64_string,
 )
-from comfy_api_nodes.util.svg_layering import embed_fonts, embed_matched_layers, image_references
-from comfy_extras.nodes_images import SVG
-from server import PromptServer
 
-GEMINI_BASE_ENDPOINT = "/proxy/vertexai/gemini"
-GEMINI_INTERACTIONS_ENDPOINT = "/proxy/gemini-interactions"
-GEMINI_DECISIONS_ENDPOINT = "/proxy/gemini-decisions"
 GEMINI_MAX_INPUT_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
-GEMINI_URL_INPUT_BUDGET = 10
 GEMINI_MAX_INLINE_BYTES = 18 * 1024 * 1024
-GEMINI_INTERACTIONS_MAX_INLINE_BYTES = 90 * 1024 * 1024  # the Interactions API rejects requests over ~100MiB
 GEMINI_IMAGE_SYS_PROMPT = (
     "You are an expert image-generation engine. You must ALWAYS produce an image.\n"
     "Interpret all user input—regardless of "
@@ -104,81 +61,22 @@ GEMINI_IMAGE_SYS_PROMPT = (
     "Prioritize generating the visual representation above any text, formatting, or conversational requests."
 )
 
-GEMINI_IMAGE_2_PRICE_BADGE = IO.PriceBadge(
-    depends_on=IO.PriceBadgeDepends(widgets=["model", "resolution"]),
-    expr="""
-    (
-      $m := widgets.model;
-      $r := widgets.resolution;
-      $isFlash := $contains($m, "nano banana 2");
-      $flashPrices := {"1k": 0.0835, "2k": 0.1217, "4k": 0.1848};
-      $proPrices := {"1k": 0.1608, "2k": 0.1608, "4k": 0.288};
-      $prices := $isFlash ? $flashPrices : $proPrices;
-      {"type":"usd","usd": $lookup($prices, $r), "format":{"suffix":"/Image","approximate":true}}
-    )
-    """,
-)
-
 
 async def create_image_parts(
     cls: type[IO.ComfyNode],
     images: Input.Image | list[Input.Image],
     image_limit: int = 0,
 ) -> list[GeminiPart]:
-    image_parts: list[GeminiPart] = []
-    if image_limit < 0:
-        raise ValueError("image_limit must be greater than or equal to 0 when creating Gemini image parts.")
-
-    # Accept either a single (possibly-batched) tensor or a list of them; share URL budget across all.
-    images_list: list[Input.Image] = images if isinstance(images, list) else [images]
-    total_images = sum(get_number_of_images(img) for img in images_list)
-    if total_images <= 0:
-        raise ValueError("No images provided to create_image_parts; at least one image is required.")
-
-    # If image_limit == 0 --> use all images; otherwise clamp to image_limit.
-    effective_max = total_images if image_limit == 0 else min(total_images, image_limit)
-
-    # Number of images we'll send as URLs (fileData)
-    num_url_images = min(effective_max, 10)  # Vertex API max number of image links
-    upload_kwargs: dict = {"wait_label": "Uploading reference images"}
-    if effective_max > num_url_images:
-        # Split path (e.g. 11+ images): suppress per-image counter to avoid a confusing dual-fraction label.
-        upload_kwargs = {
-            "wait_label": f"Uploading reference images ({num_url_images}+)",
-            "show_batch_index": False,
-        }
-    reference_images_urls = await upload_images_to_comfyapi(
-        cls,
-        images_list,
-        max_images=num_url_images,
-        **upload_kwargs,
-    )
-    for reference_image_url in reference_images_urls:
-        image_parts.append(
-            GeminiPart(
-                fileData=GeminiFileData(
-                    mimeType=GeminiMimeType.image_png,
-                    fileUri=reference_image_url,
-                )
-            )
-        )
-    if effective_max > num_url_images:
-        flat: list[torch.Tensor] = []
-        for tensor in images_list:
-            if len(tensor.shape) == 4:
-                flat.extend(tensor[i] for i in range(tensor.shape[0]))
-            else:
-                flat.append(tensor)
-        for idx in range(num_url_images, effective_max):
-            image_parts.append(
-                GeminiPart(
-                    inlineData=GeminiInlineData(
-                        mimeType=GeminiMimeType.image_png,
-                        data=tensor_to_base64_string(flat[idx]),
-                    )
-                )
-            )
-    return image_parts
+    frames = _flatten_images(images if isinstance(images, list) else [images])
+    if not frames or image_limit < 0:
+        raise ValueError("Expected at least one image and a nonnegative limit.")
+    return [
+        GeminiPart(inlineData=GeminiInlineData(
+            mimeType=GeminiMimeType.image_png,
+            data=tensor_to_base64_string(frame, mime_type="image/png"),
+        ))
+        for frame in frames[:image_limit or None]
+    ]
 
 
 def _mime_matches(mime: GeminiMimeType | None, pattern: str) -> bool:
@@ -255,7 +153,7 @@ async def get_images_from_response(response: GeminiGenerateContentResponse, thou
             image_data = base64.b64decode(part.inlineData.data)
             returned_image = bytesio_to_image_tensor(BytesIO(image_data))
         else:
-            returned_image = await download_url_to_image_tensor(part.fileData.fileUri)
+            raise ValueError("Expected inline image data from Google.")
         image_tensors.append(returned_image)
     if not image_tensors and not thought:
         # No images generated --> extract text response for a meaningful error
@@ -275,69 +173,6 @@ async def get_image_from_response(response: GeminiGenerateContentResponse, thoug
     if not image_tensors:
         return torch.zeros((1, 1024, 1024, 3))
     return torch.cat(pad_images_to_common_channels(image_tensors), dim=0)
-
-
-def get_text_from_interaction(interaction: GeminiInteraction) -> str:
-    """Extract and concatenate all model output text from an Interactions API response."""
-    texts = []
-    for step in interaction.steps or []:
-        if step.type != "model_output":
-            continue
-        for content in step.content or []:
-            if content.type == "text" and content.text:
-                texts.append(content.text)
-    return "\n".join(texts)
-
-
-async def get_video_from_interaction(
-    interaction: GeminiInteraction, cls: type[IO.ComfyNode] | None = None
-) -> InputImpl.VideoFromFile:
-    for step in interaction.steps or []:
-        if step.type != "model_output":
-            continue
-        for content in step.content or []:
-            if content.type != "video":
-                continue
-            if content.data:
-                return InputImpl.VideoFromFile(BytesIO(base64.b64decode(content.data)))
-            if content.uri:
-                return await download_interaction_video(content.uri, cls=cls)
-    model_message = get_text_from_interaction(interaction).strip()
-    if model_message:
-        raise ValueError(f"Gemini did not generate a video. Model response: {model_message}")
-    raise ValueError(
-        "Gemini did not generate a video. Try rephrasing your prompt, "
-        "shortening the requested duration, or reducing the number of input images/videos."
-    )
-
-
-GEMINI_FILES_HOST = "generativelanguage.googleapis.com"
-
-
-async def download_interaction_video(uri: str, cls: type[IO.ComfyNode] | None = None) -> InputImpl.VideoFromFile:
-    parsed = urlparse(uri)
-    if parsed.netloc != GEMINI_FILES_HOST or "/files/" not in parsed.path:
-        return await download_url_to_video_output(uri, cls=cls)
-    name = uri.split("?", 1)[0].rsplit("/files/", 1)[-1].split(":", 1)[0]
-    await poll_op(
-        cls,
-        ApiEndpoint(path=f"{GEMINI_INTERACTIONS_ENDPOINT}/files/{name}", query_params={"fields": "state"}),
-        response_model=GeminiFile,
-        status_extractor=lambda file: file.state,
-        # Google may mark a finished output FAILED; its video still downloads
-        completed_statuses=["ACTIVE", "FAILED"],
-        failed_statuses=[],
-        queued_statuses=["PROCESSING"],
-        poll_interval=3.0,
-        max_poll_attempts=200,
-    )
-    video_bytes = await sync_op_raw(
-        cls,
-        ApiEndpoint(path=f"{GEMINI_INTERACTIONS_ENDPOINT}/files/{name}:download", query_params={"alt": "media"}),
-        as_binary=True,
-        wait_label="Downloading video",
-    )
-    return InputImpl.VideoFromFile(BytesIO(video_bytes))
 
 
 def create_video_parts(video_input: Input.Video) -> list[GeminiPart]:
@@ -402,20 +237,6 @@ def _flatten_audio(audios: list[Input.Audio]) -> list[Input.Audio]:
     return clips
 
 
-async def _media_url_part(cls: type[IO.ComfyNode], kind: str, payload: Any) -> GeminiPart:
-    """Upload a single media unit to ComfyAPI storage and return a fileData (URL) part."""
-    if kind == "image":
-        url = await upload_image_to_comfyapi(cls, payload, mime_type="image/png", wait_label="Uploading image")
-        return GeminiPart(fileData=GeminiFileData(mimeType=GeminiMimeType.image_png, fileUri=url))
-    if kind == "audio":
-        url = await upload_audio_to_comfyapi(
-            cls, payload, container_format="mp3", codec_name="libmp3lame", mime_type="audio/mp3"
-        )
-        return GeminiPart(fileData=GeminiFileData(mimeType=GeminiMimeType.audio_mp3, fileUri=url))
-    url = await upload_video_to_comfyapi(cls, payload, wait_label="Uploading video")
-    return GeminiPart(fileData=GeminiFileData(mimeType=GeminiMimeType.video_mp4, fileUri=url))
-
-
 def _media_inline_part(kind: str, payload: Any) -> tuple[GeminiPart, int]:
     """Encode a single media unit as an inline base64 part; returns (part, base64_length)."""
     if kind == "image":
@@ -438,18 +259,9 @@ async def build_gemini_media_parts(
     audios: list[Input.Audio],
     videos: list[Input.Video],
     *,
-    url_budget: int = GEMINI_URL_INPUT_BUDGET,
     max_inline_bytes: int = GEMINI_MAX_INLINE_BYTES,
     video_processing: str | None = None,
 ) -> list[GeminiPart]:
-    """Build Gemini parts for multimodal inputs (images, audio, video).
-
-    fileData URLs are preferred for every media type: the upload is fetched directly by the
-    model, keeping the request body tiny regardless of media size. The URL budget is shared
-    across all media and assigned largest-first (video, then audio, then images), so that if it
-    is ever exhausted the inline-base64 overflow is limited to the smallest items. Total inline
-    payload is capped by `max_inline_bytes`.
-    """
     units: list[tuple[str, Any]] = (
         [("video", v) for v in videos]
         + [("audio", a) for a in _flatten_audio(audios)]
@@ -457,34 +269,16 @@ async def build_gemini_media_parts(
     )
 
     parts: list[GeminiPart] = []
-    url_used = 0
     inline_bytes = 0
     for kind, payload in units:
-        if url_used < url_budget:
-            part = await _media_url_part(cls, kind, payload)
-            url_used += 1
-        else:
-            part, nbytes = _media_inline_part(kind, payload)
-            inline_bytes += nbytes
-            if inline_bytes > max_inline_bytes:
-                detail = f" after the first {url_budget} inputs are uploaded as URLs" if url_budget else ""
-                raise ValueError(
-                    f"Too much media to send inline (over {max_inline_bytes // (1024 * 1024)}MB{detail}). "
-                    "Reduce the number or size of attached media."
-                )
+        part, nbytes = _media_inline_part(kind, payload)
+        inline_bytes += nbytes
+        if inline_bytes > max_inline_bytes:
+            raise ValueError("Reduce the number or size of attached media.")
         if kind == "video" and video_processing == "agentic":
             part.mediaProcessing = "AGENTIC"
         parts.append(part)
     return parts
-
-
-def to_interaction_media_part(part: GeminiPart) -> GeminiInteractionMediaPart:
-    """Convert a fileData/inlineData GeminiPart into an Interactions API media part."""
-    if part.fileData:
-        mime = part.fileData.mimeType.value
-        return GeminiInteractionMediaPart(type=mime.split("/")[0], uri=part.fileData.fileUri, mime_type=mime)
-    mime = part.inlineData.mimeType.value
-    return GeminiInteractionMediaPart(type=mime.split("/")[0], data=part.inlineData.data, mime_type=mime)
 
 
 class GeminiNode(IO.ComfyNode):
@@ -572,41 +366,7 @@ class GeminiNode(IO.ComfyNode):
             outputs=[
                 IO.String.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model"]),
-                expr="""
-                (
-                  $m := widgets.model;
-                  $contains($m, "gemini-2.5-flash") ? {
-                    "type": "list_usd",
-                    "usd": [0.0003, 0.0025],
-                    "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens"}
-                  }
-                  : $contains($m, "gemini-2.5-pro") ? {
-                    "type": "list_usd",
-                    "usd": [0.00125, 0.01],
-                    "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
-                  }
-                  : ($contains($m, "gemini-3-pro-preview") or $contains($m, "gemini-3-1-pro")) ? {
-                    "type": "list_usd",
-                    "usd": [0.002, 0.012],
-                    "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
-                  }
-                  : $contains($m, "gemini-3-1-flash-lite") ? {
-                    "type": "list_usd",
-                    "usd": [0.00025, 0.0015],
-                    "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
-                  }
-                  : {"type":"text", "text":"Token-based"}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
             is_deprecated=True,
         )
 
@@ -643,9 +403,8 @@ class GeminiNode(IO.ComfyNode):
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
-            cls,
-            endpoint=ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/{model}", method="POST"),
+        response = await generate_content(
+            model,
             data=GeminiGenerateContentRequest(
                 contents=[
                     GeminiContent(
@@ -655,51 +414,10 @@ class GeminiNode(IO.ComfyNode):
                 ],
                 systemInstruction=gemini_system_prompt,
             ),
-            response_model=GeminiGenerateContentResponse,
         )
 
         output_text = get_text_from_response(response)
         return IO.NodeOutput(output_text or "Empty response from Gemini model...")
-
-
-GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
-    depends_on=IO.PriceBadgeDepends(widgets=["model"]),
-    expr="""
-    (
-      $m := widgets.model;
-      $contains($m, "lite") ? {
-        "type": "list_usd",
-        "usd": [0.00025, 0.0015],
-        "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
-      }
-      : $contains($m, "neon") ? {
-        "type": "list_usd",
-        "usd": [0.00429, 0.02145],
-        "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
-      }
-      : ($contains($m, "argon") or $contains($m, "carbon")) ? {
-        "type": "list_usd",
-        "usd": [0.00572, 0.0286],
-        "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
-      }
-      : ($contains($m, "hydrogen") or $contains($m, "3.7 flash") or $contains($m, "3.8 flash")) ? {
-        "type": "list_usd",
-        "usd": [0.002145, 0.010725],
-        "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
-      }
-      : $contains($m, "3.5 flash") ? {
-        "type": "list_usd",
-        "usd": [0.0015, 0.009],
-        "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
-      }
-      : {
-        "type": "list_usd",
-        "usd": [0.002, 0.012],
-        "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
-      }
-    )
-    """,
-)
 
 
 GEMINI_TEXT_MODELS: dict[str, str] = {
@@ -906,9 +624,8 @@ async def _run_gemini_text(
     if system_prompt:
         gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-    response = await sync_op(
-        cls,
-        endpoint=ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/{model_id}", method="POST"),
+    response = await generate_content(
+        model_id,
         data=GeminiGenerateContentRequest(
             contents=[
                 GeminiContent(
@@ -925,7 +642,6 @@ async def _run_gemini_text(
             ),
             systemInstruction=gemini_system_prompt,
         ),
-        response_model=GeminiGenerateContentResponse,
     )
     return get_text_from_response(response) or "Empty response from Gemini model..."
 
@@ -987,13 +703,7 @@ class GeminiNodeV2(IO.ComfyNode):
             outputs=[
                 IO.String.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=GEMINI_TEXT_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
             is_deprecated=True,
         )
 
@@ -1112,13 +822,7 @@ class GeminiNodeV3(IO.ComfyNode):
             outputs=[
                 IO.String.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=GEMINI_TEXT_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
@@ -1296,15 +1000,7 @@ class GeminiImage(IO.ComfyNode):
                 IO.Image.Output(),
                 IO.String.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.039,"format":{"suffix":"/Image (1K)","approximate":true}}""",
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
@@ -1335,9 +1031,8 @@ class GeminiImage(IO.ComfyNode):
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/vertexai/gemini/{model}", method="POST"),
+        response = await generate_content(
+            model,
             data=GeminiImageGenerateContentRequest(
                 contents=[
                     GeminiContent(role=GeminiRole.user, parts=parts),
@@ -1348,7 +1043,6 @@ class GeminiImage(IO.ComfyNode):
                 ),
                 systemInstruction=gemini_system_prompt,
             ),
-            response_model=GeminiGenerateContentResponse,
         )
         return IO.NodeOutput(await get_image_from_response(response), get_text_from_response(response))
 
@@ -1430,13 +1124,7 @@ class GeminiImage2(IO.ComfyNode):
                 IO.Image.Output(),
                 IO.String.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=GEMINI_IMAGE_2_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
@@ -1474,9 +1162,8 @@ class GeminiImage2(IO.ComfyNode):
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/vertexai/gemini/{model}", method="POST"),
+        response = await generate_content(
+            model,
             data=GeminiImageGenerateContentRequest(
                 contents=[
                     GeminiContent(role=GeminiRole.user, parts=parts),
@@ -1487,7 +1174,6 @@ class GeminiImage2(IO.ComfyNode):
                 ),
                 systemInstruction=gemini_system_prompt,
             ),
-            response_model=GeminiGenerateContentResponse,
         )
         return IO.NodeOutput(await get_image_from_response(response), get_text_from_response(response))
 
@@ -1588,13 +1274,7 @@ class GeminiNanoBanana2(IO.ComfyNode):
                     "Only available with thinking_level HIGH and IMAGE+TEXT modality.",
                 ),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=GEMINI_IMAGE_2_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
             is_deprecated=True,
         )
 
@@ -1614,7 +1294,7 @@ class GeminiNanoBanana2(IO.ComfyNode):
     ) -> IO.NodeOutput:
         validate_string(prompt, strip_whitespace=True, min_length=1)
         if model == "Nano Banana 2 (Gemini 3.1 Flash Image)":
-            model = "gemini-3.1-flash-image-preview"
+            model = "gemini-3.1-flash-image"
 
         parts: list[GeminiPart] = [GeminiPart(text=prompt)]
         if images is not None:
@@ -1632,9 +1312,8 @@ class GeminiNanoBanana2(IO.ComfyNode):
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/vertexai/gemini/{model}", method="POST"),
+        response = await generate_content(
+            model,
             data=GeminiImageGenerateContentRequest(
                 contents=[
                     GeminiContent(role=GeminiRole.user, parts=parts),
@@ -1646,7 +1325,6 @@ class GeminiNanoBanana2(IO.ComfyNode):
                 ),
                 systemInstruction=gemini_system_prompt,
             ),
-            response_model=GeminiGenerateContentResponse,
         )
         return IO.NodeOutput(
             await get_image_from_response(response),
@@ -1809,38 +1487,7 @@ class GeminiNanoBanana2V2(IO.ComfyNode):
                     "Only available with IMAGE+TEXT modality.",
                 ),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution", "model.thinking_level"]),
-                expr="""
-                (
-                  $contains(widgets.model, "lite")
-                    ? {"type":"usd","usd": 0.0408, "format":{"suffix":"/Image","approximate":true}}
-                    : $contains(widgets.model, "banana 2.1")
-                      ? (
-                          $r := $lookup(widgets, "model.resolution");
-                          $t := $lookup(widgets, "model.thinking_level");
-                          $image := {"1k": 0.048048, "2k": 0.072072, "4k": 0.162162};
-                          $thinking := {"minimal": 0, "medium": 0.010725, "high": 0.01769625};
-                          {
-                            "type":"usd",
-                            "usd": $lookup($image, $r) + $lookup($thinking, $t),
-                            "format":{"suffix":"/Image","approximate":true}
-                          }
-                        )
-                      : (
-                          $r := $lookup(widgets, "model.resolution");
-                          $prices := {"1k": 0.0835, "2k": 0.1217, "4k": 0.1848};
-                          {"type":"usd","usd": $lookup($prices, $r), "format":{"suffix":"/Image","approximate":true}}
-                        )
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
@@ -1886,9 +1533,8 @@ class GeminiNanoBanana2V2(IO.ComfyNode):
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/vertexai/gemini/{model_id}", method="POST"),
+        response = await generate_content(
+            model_id,
             data=GeminiImageGenerateContentRequest(
                 contents=[
                     GeminiContent(role=GeminiRole.user, parts=parts),
@@ -1902,7 +1548,6 @@ class GeminiNanoBanana2V2(IO.ComfyNode):
                 ),
                 systemInstruction=gemini_system_prompt,
             ),
-            response_model=GeminiGenerateContentResponse,
         )
         return IO.NodeOutput(
             await get_image_from_response(response),
@@ -2039,26 +1684,7 @@ class GeminiNanoBanana3(IO.ComfyNode):
                 ),
                 IO.String.Output(display_name="text"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["resolution", "thinking_level"]),
-                expr="""
-                (
-                  $image := {"1k": 0.048048, "2k": 0.072072, "4k": 0.162162, "8k": 0.486486, "custom": 0.072072};
-                  $thinking := {"minimal": 0, "medium": 0.010725, "high": 0.01769625};
-                  {
-                    "type":"usd",
-                    "usd": $lookup($image, widgets.resolution) + $lookup($thinking, widgets.thinking_level),
-                    "format":{"suffix":"/Image","approximate":true}
-                  }
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
@@ -2102,9 +1728,8 @@ class GeminiNanoBanana3(IO.ComfyNode):
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+        response = await generate_content(
+            "gemini-nano-banana-3",
             data=GeminiImageGenerateContentRequest(
                 contents=[GeminiContent(role=GeminiRole.user, parts=parts)],
                 generationConfig=GeminiImageGenerationConfig(
@@ -2114,92 +1739,12 @@ class GeminiNanoBanana3(IO.ComfyNode):
                 ),
                 systemInstruction=gemini_system_prompt,
             ),
-            response_model=GeminiGenerateContentResponse,
         )
         output_images = pad_images_to_common_channels(await get_images_from_response(response, thought=False))
         first_size = output_images[0].shape[1:3]
         if len(output_images) > 1 and all(image.shape[1:3] == first_size for image in output_images):
             output_images = [torch.cat(output_images, dim=0)]
         return IO.NodeOutput(output_images, get_text_from_response(response))
-
-
-async def _image_from_part(part: GeminiPart) -> Image.Image:
-    if part.inlineData:
-        buf = BytesIO(base64.b64decode(part.inlineData.data))
-    else:
-        buf = BytesIO()
-        await download_url_to_bytesio(part.fileData.fileUri, buf)
-    image = Image.open(buf)
-    image.load()
-    return image
-
-
-def _view_box(svg: str) -> str:
-    match = re.search(r'viewBox\s*=\s*["\']([^"\']+)', svg)
-    return match.group(1) if match else ""
-
-
-async def _svg_from_part(part: GeminiPart) -> str:
-    if part.inlineData:
-        return base64.b64decode(part.inlineData.data).decode("utf-8")
-    buf = BytesIO()
-    await download_url_to_bytesio(part.fileData.fileUri, buf)
-    return buf.getvalue().decode("utf-8")
-
-
-async def _svg_layering_parts(
-    response: GeminiGenerateContentResponse,
-) -> tuple[list[str], list[GeminiPart], list[GeminiPart]]:
-    image_parts = [p for p in get_parts_by_type(response, "image/*") if not p.thought]
-    svg_parts = [p for p in image_parts if _mime_matches((p.inlineData or p.fileData).mimeType, "image/svg+xml")]
-    svg_ids = {id(p) for p in svg_parts}
-    raster_parts = [p for p in image_parts if id(p) not in svg_ids]
-    ordered = [p for c in response.candidates or [] if c.content for p in c.content.parts or []]
-    calls = [i for i, p in enumerate(ordered) if p.toolCall and "svg_code" in (p.toolCall.args or {})]
-    if not calls and not svg_parts:
-        reasons = [
-            c.finishMessage or c.finishReason
-            for c in response.candidates or []
-            if c.finishMessage or (c.finishReason and c.finishReason.upper() != "STOP")
-        ]
-        model_message = get_text_from_response(response).strip()[:500]
-        details = "; ".join(reasons) or (f"Model response: {model_message}" if model_message else "")
-        raise ValueError(f"Gemini did not return an SVG. {details}".strip())
-    position = {id(p): i for i, p in enumerate(ordered)}
-    if svg_parts:
-        boundary = position[id(svg_parts[0])]
-        passes = [await _svg_from_part(p) for p in svg_parts]
-    else:
-        boundary = calls[-1]
-        passes = [ordered[i].toolCall.args["svg_code"] for i in calls]
-    renders = [p for p in raster_parts if position[id(p)] > boundary]
-    if not renders:
-        raise ValueError("Gemini returned an SVG without its rendered preview, so the layers cannot be matched.")
-    picked, view_boxes = [], set()
-    for index in reversed(range(len(passes))):
-        if len(picked) < len(renders) and _view_box(passes[index]) not in view_boxes:
-            view_boxes.add(_view_box(passes[index]))
-            picked.append(index)
-    for index in reversed(range(len(passes))):
-        if len(picked) < len(renders) and index not in picked:
-            picked.append(index)
-    documents = [passes[i] for i in sorted(picked)]
-    return documents, [p for p in raster_parts if position[id(p)] < boundary], renders
-
-
-def _renders_for(documents: list[str], renders: list[Image.Image]) -> list[Image.Image]:
-    if len(documents) == 1:
-        return [renders[-1]]
-    remaining, paired = list(range(len(renders))), []
-    for svg in documents:
-        size = re.split(r"[\s,]+", _view_box(svg).strip())[2:4]
-        ratio = float(size[0]) / float(size[1]) if len(size) == 2 and float(size[1]) else None
-        index = min(remaining or range(len(renders)),
-                    key=lambda i, ratio=ratio: abs(renders[i].width / renders[i].height - ratio) if ratio else 0)
-        if index in remaining:
-            remaining.remove(index)
-        paired.append(renders[index])
-    return paired
 
 
 class GeminiNanoBanana3SVG(IO.ComfyNode):
@@ -2265,81 +1810,16 @@ class GeminiNanoBanana3SVG(IO.ComfyNode):
                     tooltip="Google's own render of the final design.",
                 ),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["thinking_level"]),
-                expr="""
-                (
-                  $ranges := {"minimal": [0.05, 0.2], "medium": [0.18, 0.45], "high": [0.4, 0.9]};
-                  $range := $lookup($ranges, widgets.thinking_level);
-                  {"type":"range_usd","min_usd": $range[0],"max_usd": $range[1],"format":{"approximate":true}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        prompt: str,
-        resolution: str,
-        thinking_level: str,
-        images: dict,
-        seed: int,
-        system_prompt: str = "",
-    ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=True, min_length=1)
-        image_tensors = [t for t in images.values() if t is not None]
-        parts: list[GeminiPart] = [GeminiPart(text=prompt)]
-        if image_tensors:
-            parts.extend(await create_image_parts(cls, image_tensors))
-        gemini_system_prompt = None
-        if system_prompt:
-            gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
-        response = await sync_op(
-            cls,
-            ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
-            data=GeminiImageGenerateContentRequest(
-                contents=[GeminiContent(role=GeminiRole.user, parts=parts)],
-                generationConfig=GeminiImageGenerationConfig(
-                    responseModalities=["TEXT", "IMAGE"],
-                    imageConfig=GeminiImageConfig(imageSize=resolution, task="SVG_LAYERING"),
-                    thinkingConfig=GeminiThinkingConfig(thinkingLevel=thinking_level),
-                ),
-                systemInstruction=gemini_system_prompt,
-            ),
-            response_model=GeminiGenerateContentResponse,
-        )
-        documents, candidate_parts, render_parts = await _svg_layering_parts(response)
-        candidates = list(await asyncio.gather(*(_image_from_part(p) for p in candidate_parts)))
-        renders = list(await asyncio.gather(*(_image_from_part(p) for p in render_parts)))
-        if sum(len(image_references(svg)) for svg in documents) > len(candidates):
-            candidates += [tensor_to_pil(t[i], total_pixels=None) for t in image_tensors for i in range(t.shape[0])]
-        svgs, used_renders = [], []
-        for svg, render in zip(documents, _renders_for(documents, renders)):
-            if image_references(svg):
-                svg = await asyncio.to_thread(embed_matched_layers, svg, candidates, render)
-            svgs.append(BytesIO((await embed_fonts(svg)).encode("utf-8")))
-            used_renders.append(bytesio_to_image_tensor(pil_to_bytesio(render)))
-        if all(r.shape == used_renders[0].shape for r in used_renders):
-            used_renders = [torch.cat(used_renders, dim=0)]
-        return IO.NodeOutput(SVG(svgs), used_renders)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 OMNI_MAX_IMAGES = 14
 OMNI_MAX_VIDEOS = 3
-OMNI_URI_DELIVERY_RESOLUTIONS = ("1080p", "4k")
-
-OMNI_MODELS: dict[str, str] = {
-    "Omni Flash": "gemini-omni-flash-preview",
-    "Omni Flash 1.1": "gemini-omni-1.1-flash",
-    "Omni Flash 1.2": "gemini-omni-1.2-flash",
-}
 
 
 def _omni_flash_inputs() -> list[Input]:
@@ -2427,69 +1907,13 @@ class GeminiVideoOmni(IO.ComfyNode):
                 IO.Video.Output(),
                 IO.String.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
+            hidden=[IO.Hidden.unique_id],
             is_deprecated=True,
-            price_badge=IO.PriceBadge(
-                expr='{"type":"usd","usd":0.1449,"format":{"suffix":"/second","approximate":true}}'
-            ),
         )
 
     @classmethod
-    async def execute(cls, model: dict, seed: int) -> IO.NodeOutput:
-        prompt = model.get("prompt") or ""
-        validate_string(prompt, strip_whitespace=True, min_length=1)
-        model_id = OMNI_MODELS[model["model"]]
-
-        images = [t for t in (model.get("images") or {}).values() if t is not None]
-        videos = [v for v in (model.get("videos") or {}).values() if v is not None]
-        if sum(get_number_of_images(t) for t in images) > OMNI_MAX_IMAGES:
-            raise ValueError(f"The current maximum number of supported images is {OMNI_MAX_IMAGES}.")
-        if len(videos) > OMNI_MAX_VIDEOS:
-            raise ValueError(f"The current maximum number of supported videos is {OMNI_MAX_VIDEOS}.")
-        for video in videos:
-            validate_video_duration(video, max_duration=10)
-
-        parts: list[GeminiInteractionTextPart | GeminiInteractionMediaPart] = []
-        if images or videos:
-            # The Interactions API accepts video only inline or as a Files API URI, not as an HTTP URL.
-            media_parts = await build_gemini_media_parts(
-                cls, [], [], videos, url_budget=0, max_inline_bytes=GEMINI_INTERACTIONS_MAX_INLINE_BYTES
-            )
-            video_inline_bytes = sum(len(p.inlineData.data) for p in media_parts)
-            media_parts += await build_gemini_media_parts(
-                cls, images, [], [], max_inline_bytes=GEMINI_INTERACTIONS_MAX_INLINE_BYTES - video_inline_bytes
-            )
-            parts.extend(to_interaction_media_part(p) for p in media_parts)
-        parts.append(GeminiInteractionTextPart(text=prompt))
-        interaction = await sync_op(
-            cls,
-            ApiEndpoint(path=GEMINI_INTERACTIONS_ENDPOINT, method="POST"),
-            data=GeminiInteractionRequest(
-                model=model_id,
-                input=parts,
-                generation_config=GeminiInteractionGenerationConfig(
-                    temperature=model.get("temperature", 1.0),
-                    top_p=model.get("top_p", 0.95),
-                ),
-            ),
-            response_model=GeminiInteraction,
-            asset_urls=True,
-        )
-        if interaction.status != "completed":
-            model_message = get_text_from_interaction(interaction).strip()
-            raise ValueError(
-                f"Gemini interaction did not complete (status: {interaction.status})."
-                + (f" Model response: {model_message}" if model_message else "")
-            )
-        return IO.NodeOutput(
-            await get_video_from_interaction(interaction, cls=cls),
-            get_text_from_interaction(interaction),
-        )
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 def _omni_task_input(with_extend: bool) -> Input:
@@ -2676,7 +2100,6 @@ def _omni_v2_flash_1_2_inputs() -> list[Input]:
     ]
 
 
-
 class GeminiVideoOmniV2(IO.ComfyNode):
 
     @classmethod
@@ -2704,114 +2127,12 @@ class GeminiVideoOmniV2(IO.ComfyNode):
                 IO.Video.Output(),
                 IO.String.Output(),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution"]),
-                expr="""
-                (
-                  $prices := widgets.model = "omni flash 1.2"
-                    ? {"360p": 0.0331, "720p": 0.0994, "1080p": 0.1491, "4k": 0.2982}
-                    : {"360p": 0.0483, "720p": 0.1449, "1080p": 0.2174, "4k": 0.4349};
-                  $r := $lookup(widgets, "model.resolution");
-                  {"type":"usd","usd": $lookup($prices, $r ? $r : "720p"),
-                   "format":{"suffix":"/second","approximate":true}}
-                )
-                """,
-            ),
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
-        prompt = model.get("prompt") or ""
-        validate_string(prompt, strip_whitespace=True, min_length=1)
-        model_id = OMNI_MODELS[model["model"]]
-        task = model["task_type"]
-
-        images = [t for t in (model.get("images") or {}).values() if t is not None]
-        videos = [v for v in (model.get("videos") or {}).values() if v is not None]
-        total_images = sum(get_number_of_images(t) for t in images)
-        if total_images > OMNI_MAX_IMAGES:
-            raise ValueError(f"The current maximum number of supported images is {OMNI_MAX_IMAGES}.")
-        if len(videos) > OMNI_MAX_VIDEOS:
-            raise ValueError(f"The current maximum number of supported videos is {OMNI_MAX_VIDEOS}.")
-        max_video_duration = 10.1
-        if model["model"] == "Omni Flash 1.2":
-            max_video_duration = 25.1 if task == "extend" else 15.1
-        for video in videos:
-            validate_video_duration(video, max_duration=max_video_duration)
-        if task == "text_to_video" and (images or videos):
-            raise ValueError("The 'text_to_video' task generates from the prompt alone; detach the reference media.")
-        if task == "image_to_video" and videos:
-            raise ValueError(
-                "The 'image_to_video' task takes images only; detach the video(s) or use 'reference_to_video'."
-            )
-        if task == "image_to_video" and not 1 <= total_images <= 2:
-            raise ValueError(
-                "The 'image_to_video' task takes one image as the starting frame, "
-                "and an optional second one as the ending frame."
-            )
-        if task in ("edit", "extend") and len(videos) != 1:
-            raise ValueError(f"The '{task}' task requires exactly one input video.")
-
-        parts: list[GeminiInteractionTextPart | GeminiInteractionMediaPart] = []
-        if images or videos:
-            # The Interactions API accepts video only inline or as a Files API URI, not as an HTTP URL.
-            media_parts = await build_gemini_media_parts(
-                cls, [], [], videos, url_budget=0, max_inline_bytes=GEMINI_INTERACTIONS_MAX_INLINE_BYTES
-            )
-            video_inline_bytes = sum(len(p.inlineData.data) for p in media_parts)
-            media_parts += await build_gemini_media_parts(
-                cls, images, [], [], max_inline_bytes=GEMINI_INTERACTIONS_MAX_INLINE_BYTES - video_inline_bytes
-            )
-            parts.extend(to_interaction_media_part(p) for p in media_parts)
-        parts.append(GeminiInteractionTextPart(text=prompt))
-
-        resolution = model.get("resolution")
-        response_format = GeminiInteractionResponseFormat(
-            resolution=resolution,
-            aspect_ratio=None if task in ("edit", "extend") else model["aspect_ratio"],
-            delivery="uri" if resolution in OMNI_URI_DELIVERY_RESOLUTIONS else None,
-        )
-        generation_config = None
-        if task != "auto" or "temperature" in model:
-            generation_config = GeminiInteractionGenerationConfig(
-                temperature=model.get("temperature"),
-                top_p=model.get("top_p"),
-                video_config=GeminiInteractionVideoConfig(task=task) if task != "auto" else None,
-            )
-
-        interaction = await sync_op(
-            cls,
-            ApiEndpoint(path=GEMINI_INTERACTIONS_ENDPOINT, method="POST"),
-            data=GeminiInteractionRequest(
-                model=model_id,
-                input=parts,
-                generation_config=generation_config,
-                response_format=response_format,
-            ),
-            response_model=GeminiInteraction,
-            asset_urls=True,
-        )
-        if interaction.status != "completed":
-            model_message = get_text_from_interaction(interaction).strip()
-            raise ValueError(
-                f"Gemini interaction did not complete (status: {interaction.status})."
-                + (f" Model response: {model_message}" if model_message else "")
-            )
-        return IO.NodeOutput(
-            await get_video_from_interaction(interaction, cls=cls),
-            get_text_from_interaction(interaction),
-        )
-
-
-GEMINI_DECISION_PRICE_BADGE = IO.PriceBadge(
-    expr="""{"type":"usd","usd":0.143,"format":{"approximate":true,"suffix":" per 1M tokens"}}""",
-)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 def _decision_inputs() -> list[Input]:
@@ -2825,75 +2146,6 @@ def _decision_inputs() -> list[Input]:
             tooltip="The text the question is about, such as a prompt or an LLM response.",
         ),
     ]
-
-
-def _decision_labels(items: dict[str, Any], count: int, unit: str) -> list[str]:
-    labels = []
-    for name, item in items.items():
-        n = count(item)
-        labels.extend([name] if n == 1 else [f"{name}, {unit} {i}" for i in range(1, n + 1)])
-    return labels
-
-
-async def _decision_input(
-    cls: type[IO.ComfyNode],
-    text: str,
-    images: dict[str, Input.Image],
-    audio: dict[str, Input.Audio],
-    video: dict[str, Input.Video],
-) -> list[GeminiInteractionTextPart | GeminiInteractionMediaPart]:
-    images = {name: image for name, image in images.items() if image is not None}
-    audio = {name: clip for name, clip in audio.items() if clip is not None}
-    video = {name: clip for name, clip in video.items() if clip is not None}
-    blocks: list[GeminiInteractionTextPart | GeminiInteractionMediaPart] = []
-    if text.strip():
-        blocks.append(GeminiInteractionTextPart(text=f"text:\n{text}\n"))
-    labels = (
-        list(video)
-        + _decision_labels(audio, lambda clip: clip["waveform"].shape[0], "clip")
-        + _decision_labels(images, get_number_of_images, "frame")
-    )
-    if labels:
-        parts = await build_gemini_media_parts(cls, list(images.values()), list(audio.values()), list(video.values()))
-        for label, part in zip(labels, parts):
-            blocks.append(GeminiInteractionTextPart(text=f"{label}:\n"))
-            blocks.append(to_interaction_media_part(part))
-    if not blocks:
-        raise ValueError("Connect text, an image, audio or video for the question to be about.")
-    return blocks
-
-
-async def _run_gemini_decision(
-    cls: type[IO.ComfyNode],
-    model: str,
-    question: GeminiDecisionNoulQuestion | GeminiDecisionChoiceQuestion | GeminiDecisionScoreQuestion,
-    blocks: list[GeminiInteractionTextPart | GeminiInteractionMediaPart],
-) -> GeminiDecisionAnswer:
-    response = await sync_op(
-        cls,
-        ApiEndpoint(path=GEMINI_DECISIONS_ENDPOINT, method="POST"),
-        response_model=GeminiDecisionResponse,
-        data=GeminiDecisionRequest(model=model, input=blocks, questions={"answer": question}),
-    )
-    return response.answers["answer"]
-
-
-def _parse_decision_options(options: str) -> list[str]:
-    names: list[str] = []
-    for number, line in enumerate(options.splitlines(), 1):
-        name = line.strip()
-        if not name:
-            continue
-        if len(name) > 128:
-            raise ValueError(f"The option on line {number} is longer than 128 characters.")
-        if not name.isprintable():
-            raise ValueError(f"The option on line {number} contains an invisible or control character.")
-        if list(map(str.casefold, name)) in (list(map(str.casefold, n)) for n in names):
-            raise ValueError(f"The option '{name}' is listed twice. Options must differ by more than letter case.")
-        names.append(name)
-    if not 2 <= len(names) <= 255:
-        raise ValueError(f"Give 2 to 255 options, one per line. Got {len(names)}.")
-    return names
 
 
 class GeminiDecisionYesNo(IO.ComfyNode):
@@ -2933,34 +2185,12 @@ class GeminiDecisionYesNo(IO.ComfyNode):
                 IO.String.Output(display_name="answer"),
                 IO.Float.Output(display_name="probability"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=GEMINI_DECISION_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        question: str,
-        threshold: float,
-        images: IO.Autogrow.Type,
-        audio: IO.Autogrow.Type,
-        video: IO.Autogrow.Type,
-        text: str = "",
-    ) -> IO.NodeOutput:
-        validate_string(question, field_name="question", min_length=1, max_length=5000)
-        validate_string(text, field_name="text", max_length=20000)
-        blocks = await _decision_input(cls, text, images, audio, video)
-        answer = await _run_gemini_decision(cls, model, GeminiDecisionNoulQuestion(instructions=question), blocks)
-        result = answer.noul >= threshold
-        verdict = "yes" if result else "no"
-        PromptServer.instance.send_progress_text(f"{verdict} · {answer.noul:.2f}", cls.hidden.unique_id)
-        return IO.NodeOutput(result, verdict, answer.noul)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class GeminiDecisionChoice(IO.ComfyNode):
@@ -3000,38 +2230,12 @@ class GeminiDecisionChoice(IO.ComfyNode):
                 ),
                 IO.Float.Output(display_name="confidence"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=GEMINI_DECISION_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        question: str,
-        options: str,
-        images: IO.Autogrow.Type,
-        audio: IO.Autogrow.Type,
-        video: IO.Autogrow.Type,
-        text: str = "",
-    ) -> IO.NodeOutput:
-        validate_string(question, field_name="question", min_length=1, max_length=5000)
-        validate_string(text, field_name="text", max_length=20000)
-        names = _parse_decision_options(options)
-        blocks = await _decision_input(cls, text, images, audio, video)
-        answer = await _run_gemini_decision(
-            cls,
-            model,
-            GeminiDecisionChoiceQuestion(instructions=question, criteria={name: "" for name in names}),
-            blocks,
-        )
-        PromptServer.instance.send_progress_text(f"{answer.choice} · {answer.confidence:.2f}", cls.hidden.unique_id)
-        return IO.NodeOutput(answer.choice, names.index(answer.choice), answer.confidence)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class GeminiDecisionPickImage(IO.ComfyNode):
@@ -3066,41 +2270,12 @@ class GeminiDecisionPickImage(IO.ComfyNode):
                 IO.Int.Output(display_name="index"),
                 IO.Float.Output(display_name="confidence"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=GEMINI_DECISION_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        question: str,
-        images: Input.Image,
-        text: str = "",
-    ) -> IO.NodeOutput:
-        validate_string(question, field_name="question", min_length=1, max_length=5000)
-        validate_string(text, field_name="text", max_length=20000)
-        count = get_number_of_images(images)
-        if not 2 <= count <= 64:
-            raise ValueError(f"Pick Image takes 2 to 64 images, got {count}.")
-        names = [f"images, frame {i}" for i in range(1, count + 1)]
-        blocks = await _decision_input(cls, text, {"images": images}, {}, {})
-        answer = await _run_gemini_decision(
-            cls,
-            model,
-            GeminiDecisionChoiceQuestion(instructions=question, criteria={name: "" for name in names}),
-            blocks,
-        )
-        index = names.index(answer.choice)
-        PromptServer.instance.send_progress_text(
-            f"image {index + 1} of {count} · {answer.confidence:.2f}", cls.hidden.unique_id
-        )
-        return IO.NodeOutput(index, answer.confidence)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 class GeminiDecisionScore(IO.ComfyNode):
@@ -3137,48 +2312,15 @@ class GeminiDecisionScore(IO.ComfyNode):
                 IO.Boolean.Output(display_name="result"),
                 IO.Float.Output(display_name="score"),
             ],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=GEMINI_DECISION_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: str,
-        question: str,
-        threshold: float,
-        images: IO.Autogrow.Type,
-        audio: IO.Autogrow.Type,
-        video: IO.Autogrow.Type,
-        text: str = "",
-    ) -> IO.NodeOutput:
-        validate_string(question, field_name="question", min_length=1, max_length=5000)
-        validate_string(text, field_name="text", max_length=20000)
-        blocks = await _decision_input(cls, text, images, audio, video)
-        answer = await _run_gemini_decision(
-            cls,
-            model,
-            GeminiDecisionScoreQuestion(instructions=question, criteria=[str(i) for i in range(1, 11)]),
-            blocks,
-        )
-        score = answer.score + 1
-        result = score >= threshold
-        PromptServer.instance.send_progress_text(
-            f"{score:.1f} / 10 · {'pass' if result else 'fail'}", cls.hidden.unique_id
-        )
-        return IO.NodeOutput(result, score)
+    def execute(cls, *args, **kwargs):
+        raise NotImplementedError(f"{cls.__name__} has no direct provider implementation.")
 
 
 GEMINI_TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"]
-GEMINI_TTS_PRICE_BADGE = IO.PriceBadge(
-    depends_on=IO.PriceBadgeDepends(widgets=["model"]),
-    expr="""{"type":"usd","usd":widgets.model = "gemini-3.8-flash-lite-tts" ? 0.02574 : 0.03861,"format":{"suffix":"/minute","approximate":true}}""",
-)
 
 
 def _gemini_tts_model_input() -> Input:
@@ -3218,10 +2360,8 @@ def _gemini_tts_voice_id(picked: dict, key: str) -> str:
 async def _run_gemini_tts(
     cls: type[IO.ComfyNode], model: str, parts: list[GeminiSpeechPart], speech_config: GeminiSpeechConfig
 ) -> Input.Audio:
-    response = await router_op(
-        cls,
-        f"vertexai/{model}",
-        response_model=GeminiGenerateContentResponse,
+    response = await generate_content(
+        model,
         data=GeminiSpeechRequest(
             contents=[GeminiSpeechContent(role=GeminiRole.user, parts=parts)],
             generationConfig=GeminiSpeechGenerationConfig(responseModalities=["AUDIO"], speechConfig=speech_config),
@@ -3295,13 +2435,7 @@ class GeminiTextToSpeech(IO.ComfyNode):
                 _omni_seed_input(),
             ],
             outputs=[IO.Audio.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=GEMINI_TTS_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
@@ -3350,13 +2484,7 @@ class GeminiTextToDialog(IO.ComfyNode):
                 _omni_seed_input(),
             ],
             outputs=[IO.Audio.Output()],
-            hidden=[
-                IO.Hidden.auth_token_comfy_org,
-                IO.Hidden.api_key_comfy_org,
-                IO.Hidden.unique_id,
-            ],
-            is_api_node=True,
-            price_badge=GEMINI_TTS_PRICE_BADGE,
+            hidden=[IO.Hidden.unique_id],
         )
 
     @classmethod
